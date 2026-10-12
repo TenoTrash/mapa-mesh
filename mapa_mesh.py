@@ -2,27 +2,23 @@
 # -*- coding: utf-8 -*-
 
 # =============================================================================
-# mapa-mesh — v1.1
+# mapa-mesh — v1.0
 # Muestra nodos Meshtastic con GPS en un mapa local.
-# Realiza traceroute activo cuando llega un paquete de posicion,
-# dibuja ruta de ida (azul) y vuelta (naranja) sobre Leaflet/OSM.
 # =============================================================================
 
 import time
-import json
 import math
 import threading
 import logging
 import logging.handlers
-from dataclasses import dataclass, asdict, field
-from typing import Dict, Optional, List, Tuple
+from dataclasses import dataclass
+from typing import Dict, Optional, List
 
 from flask import Flask, Response, jsonify
 from flask_socketio import SocketIO
 from pubsub import pub
 
 import meshtastic.serial_interface
-from meshtastic.protobuf import mesh_pb2, portnums_pb2
 
 import os as _os_log
 _LOG_FILE = _os_log.path.join(_os_log.path.dirname(_os_log.path.abspath(__file__)), "mapa_mesh.log")
@@ -47,7 +43,7 @@ log.info(f"Log guardado en: {_LOG_FILE}")
 #                               CONFIGURACION
 # =============================================================================
 
-SERIAL_PORT   = "/dev/ttyUSB0"
+SERIAL_PORT   = "/dev/ttyACM0"
 BIND_HOST     = "0.0.0.0"
 BIND_PORT     = 8080
 
@@ -60,39 +56,23 @@ MAP_CENTER_LAT  = HOME_LAT
 MAP_CENTER_LON  = HOME_LON
 MAP_CENTER_ZOOM = 11
 
-# Tiempo mínimo entre traceroutes al mismo nodo (segundos)
-TRACEROUTE_COOLDOWN_SEC = 5 * 60 #cada 5 minutos
-
-# Timeout para esperar respuesta de traceroute (segundos)
-TRACEROUTE_TIMEOUT_SEC  = 15
-
 # Borrar nodos no escuchados después de N horas
 PRUNE_AFTER_SEC = 36 * 60 * 60
+
+# Ocultar la posición GPS (sin borrar el nodo) si no se recibe un fix fresco
+# después de N horas — el nodo sigue en la lista, pero el pin desaparece.
+GPS_STALE_AFTER_SEC = 36 * 60 * 60
+
+# Resetear la NodeDB del nodo local (conectado por serial) cada N horas,
+# para no acumular indefinidamente nodos/posiciones viejas en el firmware.
+NODEDB_RESET_INTERVAL_SEC = 72 * 60 * 60
 
 # Intervalo de polling del frontend (segundos)
 POLL_REFRESH_SEC = 10
 
-# Intervalo del ciclo periódico de traceroute a todos los nodos con GPS (segundos)
-TRACEROUTE_PERIODIC_SEC = 5 * 60   # cada 5 minutos
-
-# Archivo de backup de estado (mismo directorio que el script)
-import os as _os
-BACKUP_FILE = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "state_backup.json")
-
 # =============================================================================
 #                               MODELO DE DATOS
 # =============================================================================
-
-@dataclass
-class RouteInfo:
-    """Resultado de un traceroute hacia un nodo."""
-    # Lista de node_ids intermedios (sin incluir origen ni destino)
-    hops_forward: List[str]  = field(default_factory=list)
-    hops_back:    List[str]  = field(default_factory=list)
-    hop_count_fwd: int       = 0
-    hop_count_back: int      = 0
-    timestamp: float         = 0.0
-
 
 @dataclass
 class MessageEntry:
@@ -113,15 +93,12 @@ class NodeEntry:
     lon:        Optional[float] = None
     alt:        Optional[float] = None
     last_seen:  float         = 0.0
+    last_gps_seen: float      = 0.0   # último fix de posición válido (distinto de last_seen)
     rssi:       Optional[float] = None
     snr:        Optional[float] = None
     hops:       Optional[int]   = None
     dist_km:    Optional[float] = None
     role:       str           = ""   # ROUTER, ROUTER_LATE, CLIENT_MUTE, CLIENT, CLIENT_HIDDEN, etc.
-    route:      Optional[RouteInfo] = None
-    # Control de traceroute
-    last_traceroute_ts: float = 0.0
-    traceroute_pending: bool  = False
 
 
 # =============================================================================
@@ -141,24 +118,9 @@ last_packet_ts = 0.0
 connected      = False
 last_error     = ""
 
-# Referencia global a la interfaz Meshtastic (necesaria para enviar traceroute)
+# Referencia global a la interfaz Meshtastic
 iface_lock  = threading.Lock()
 iface_ref: Optional[meshtastic.serial_interface.SerialInterface] = None
-
-# ── Cola serializada de traceroutes ─────────────────────────────────────────
-# Un único worker consume esta cola de a un nodo por vez.
-# Esto garantiza: sin paralelismo, sin colisiones de respuesta.
-# La cola es una cola de prioridad por distancia (ver DistancePriorityQueue
-# más abajo): se procesan primero los nodos más cercanos y se va "expandiendo"
-# hacia los más lejanos, en vez de simple orden de llegada (FIFO).
-traceroute_queue: "DistancePriorityQueue"  # se instancia después de definir la clase
-
-# Timestamp del último traceroute enviado (global, no por nodo)
-last_traceroute_sent_ts: float = 0.0
-traceroute_global_lock = threading.Lock()
-
-# Cooldown mínimo forzado por el firmware (30s hardcodeado en TraceRouteModule.h)
-FIRMWARE_COOLDOWN_SEC = 31  # 1s de margen sobre los 30s del firmware
 
 
 # =============================================================================
@@ -206,16 +168,24 @@ def update_node(node_id: str, **kwargs):
             if hasattr(entry, k) and v is not None:
                 setattr(entry, k, v)
         entry.last_seen = now()
+        if kwargs.get("lat") is not None and kwargs.get("lon") is not None:
+            entry.last_gps_seen = entry.last_seen
     return entry
 
 
 def prune_nodes():
-    cutoff = now() - PRUNE_AFTER_SEC
+    cutoff     = now() - PRUNE_AFTER_SEC
+    gps_cutoff = now() - GPS_STALE_AFTER_SEC
     with nodes_lock:
         to_del = [nid for nid, e in nodes.items() if e.last_seen < cutoff]
         for nid in to_del:
             del nodes[nid]
             log.info(f"Nodo purgado por inactividad: {nid}")
+
+        for nid, e in nodes.items():
+            if e.lat is not None and e.last_gps_seen < gps_cutoff:
+                e.lat = e.lon = e.alt = e.dist_km = None
+                log.info(f"Posición GPS obsoleta descartada: {nid}")
 
 
 def serialize_nodes() -> list:
@@ -235,18 +205,8 @@ def serialize_nodes() -> list:
                 "snr":         e.snr,
                 "hops":        e.hops,
                 "dist_km":     e.dist_km,
-                "traceroute_pending": e.traceroute_pending,
-                "role":  e.role,
-                "route": None,
+                "role":        e.role,
             }
-            if e.route:
-                d["route"] = {
-                    "hops_forward":    e.route.hops_forward,
-                    "hops_back":       e.route.hops_back,
-                    "hop_count_fwd":   e.route.hop_count_fwd,
-                    "hop_count_back":  e.route.hop_count_back,
-                    "timestamp":       e.route.timestamp,
-                }
             result.append(d)
     return result
 
@@ -267,367 +227,6 @@ def serialize_messages() -> list:
 
 
 # =============================================================================
-#                         TRACEROUTE ACTIVO — WORKER SERIALIZADO
-# =============================================================================
-#
-# Diseño:
-#   - Un único hilo (traceroute_worker) consume traceroute_queue de a uno.
-#   - sendTraceRoute() bloquea hasta recibir respuesta o lanzar excepción
-#     por timeout (MeshInterface.MeshInterfaceError). No hay eventos manuales.
-#   - Entre cada envío se respeta FIRMWARE_COOLDOWN_SEC (31s) a nivel global.
-#   - maybe_schedule_traceroute() solo encola si el nodo no está ya pendiente
-#     y pasó TRACEROUTE_COOLDOWN_SEC desde su último traceroute individual.
-#   - La cola descarta duplicados: si un nodo ya está encolado, no se vuelve
-#     a encolar aunque lleguen más paquetes suyos.
-#   - La cola prioriza por distancia (dist_km al nodo home): los nodos más
-#     cercanos se traceroutean primero y la "frontera" de traceroutes se va
-#     expandiendo hacia nodos más lejanos. Esto tiene sentido porque los
-#     nodos cercanos suelen tener mejor enlace y responden más rápido/
-#     confiablemente, y porque sus rutas frecuentemente son prerequisito
-#     (hops intermedios) para resolver las rutas de nodos lejanos.
-#   - Cada TRACEROUTE_QUEUE_REORG_SEC (15 min) se recalculan las prioridades
-#     de todo lo que sigue en cola y se reconstruye el heap, para reflejar
-#     posiciones actualizadas o nodos nuevos que se colaron con más prioridad.
-#
-# =============================================================================
-
-import heapq
-import itertools
-
-
-class DistancePriorityQueue:
-    """
-    Cola de prioridad thread-safe para traceroutes, ordenada por distancia
-    (menor distancia = mayor prioridad = se procesa antes). Nodos sin
-    distancia conocida van al final (prioridad infinita).
-
-    Es "reorganizable": reorganize() recalcula la prioridad de cada nodo
-    que sigue en cola (sin tocar los que ya se sacaron) y reconstruye el
-    heap, para que la cola refleje distancias actualizadas con el tiempo.
-    """
-
-    def __init__(self):
-        self._heap: List[Tuple[float, int, str]] = []   # (priority, seq, node_id)
-        self._members: set = set()                       # node_ids en cola (evita duplicados)
-        self._counter = itertools.count()                 # desempate estable entre iguales
-        self._lock = threading.Lock()
-        self._not_empty = threading.Condition(self._lock)
-
-    def put(self, node_id: str, priority: float) -> bool:
-        """Encola node_id. Devuelve False si ya estaba en la cola (no-op)."""
-        with self._not_empty:
-            if node_id in self._members:
-                return False
-            self._members.add(node_id)
-            heapq.heappush(self._heap, (priority, next(self._counter), node_id))
-            self._not_empty.notify()
-            return True
-
-    def get(self) -> str:
-        """Bloquea hasta que haya un nodo disponible y devuelve el de mayor prioridad."""
-        with self._not_empty:
-            while not self._heap:
-                self._not_empty.wait()
-            _priority, _seq, node_id = heapq.heappop(self._heap)
-            self._members.discard(node_id)
-            return node_id
-
-    def contains(self, node_id: str) -> bool:
-        with self._lock:
-            return node_id in self._members
-
-    def qsize(self) -> int:
-        with self._lock:
-            return len(self._heap)
-
-    def reorganize(self, priority_func):
-        """
-        Recalcula la prioridad de cada nodo actualmente en cola (llamando a
-        priority_func(node_id) -> float) y reconstruye el heap desde cero.
-        No afecta al nodo que el worker ya sacó de la cola y está procesando.
-        """
-        with self._not_empty:
-            if not self._heap:
-                return
-            rebuilt = [
-                (priority_func(node_id), next(self._counter), node_id)
-                for (_old_priority, _old_seq, node_id) in self._heap
-            ]
-            heapq.heapify(rebuilt)
-            self._heap = rebuilt
-            self._not_empty.notify_all()
-
-
-traceroute_queue = DistancePriorityQueue()
-
-
-def _node_priority(node_id: str) -> float:
-    """Prioridad de traceroute de un nodo: su dist_km actual (o infinito si se desconoce)."""
-    with nodes_lock:
-        entry = nodes.get(node_id)
-        if entry and entry.dist_km is not None:
-            return entry.dist_km
-    return float("inf")
-
-
-def traceroute_worker():
-    """
-    Hilo único que procesa traceroutes de forma serializada.
-    Corre para siempre como daemon.
-    """
-    global last_traceroute_sent_ts
-
-    while True:
-        # Bloquea hasta que haya un nodo en la cola (el de mayor prioridad, i.e. más cercano)
-        node_id = traceroute_queue.get()
-
-        # Verificar que el nodo sigue existiendo y tiene GPS
-        with nodes_lock:
-            entry = nodes.get(node_id)
-            if not entry or entry.lat is None or entry.lon is None:
-                log.info(f"Traceroute descartado (nodo sin GPS o eliminado): {node_id}")
-                with nodes_lock:
-                    if node_id in nodes:
-                        nodes[node_id].traceroute_pending = False
-                continue
-
-        # Respetar cooldown global del firmware entre envíos consecutivos
-        with traceroute_global_lock:
-            elapsed = now() - last_traceroute_sent_ts
-            wait_sec = FIRMWARE_COOLDOWN_SEC - elapsed
-            if wait_sec > 0:
-                log.info(f"Esperando cooldown de firmware: {wait_sec:.1f}s antes de traceroute a {node_id}")
-                time.sleep(wait_sec)
-
-        # Obtener interfaz
-        with iface_lock:
-            iface = iface_ref
-
-        if iface is None:
-            log.warning(f"Traceroute cancelado: sin interfaz ({node_id})")
-            with nodes_lock:
-                if node_id in nodes:
-                    nodes[node_id].traceroute_pending = False
-            continue
-
-        log.info(f"Traceroute → {node_id}")
-
-        # Usamos sendData() directamente en lugar de sendTraceRoute().
-        #
-        # sendTraceRoute() internamente hace:
-        #   1. sendData(... TRACEROUTE_APP ...)   ← lo que queremos
-        #   2. waitForTraceRoute(waitFactor)       ← NO lo queremos
-        #
-        # El waitFactor = min(len(nodes)-1, hopLimit) = min(144, 7) = 7
-        # expireTimeout = 20s * 7 = 140s de bloqueo por traceroute fallido.
-        #
-        # La respuesta del traceroute llega por pubsub (on_receive TRACEROUTE_APP)
-        # de forma completamente asíncrona — waitForTraceRoute() es redundante
-        # para nuestro uso y solo causa bloqueo y fuga de hilos.
-        #
-        # Usando sendData() directamente el worker retorna INMEDIATAMENTE
-        # después de enviar el paquete, sin esperar respuesta. La respuesta
-        # llega cuando llega, por on_receive.
-        try:
-            r = mesh_pb2.RouteDiscovery()
-            iface.sendData(
-                r,
-                destinationId=node_id,
-                portNum=portnums_pb2.PortNum.TRACEROUTE_APP,
-                wantResponse=True,
-                hopLimit=7,
-            )
-        except Exception as e:
-            log.warning(f"sendData traceroute excepcion para {node_id}: {e}")
-
-        # Registrar timestamp después del envío (retorna inmediatamente)
-        with traceroute_global_lock:
-            last_traceroute_sent_ts = now()
-
-        with nodes_lock:
-            if node_id in nodes:
-                nodes[node_id].traceroute_pending = False
-                nodes[node_id].last_traceroute_ts = now()
-
-        # Empujar actualización al frontend
-        socketio.emit("nodes_update", {"nodes": serialize_nodes(), "status": get_status()})
-
-
-def maybe_schedule_traceroute(node_id: str):
-    """
-    Encola un traceroute para node_id si:
-      - Tiene GPS
-      - No está ya encolado o en ejecución (traceroute_pending)
-      - Pasó TRACEROUTE_COOLDOWN_SEC desde su último traceroute individual
-    La prioridad en la cola es su distancia actual (dist_km) al nodo home:
-    a menor distancia, antes se procesa.
-    """
-    with nodes_lock:
-        entry = nodes.get(node_id)
-        if not entry:
-            return
-        has_pos     = entry.lat is not None and entry.lon is not None
-        pending     = entry.traceroute_pending
-        elapsed     = now() - entry.last_traceroute_ts
-        cooldown_ok = elapsed >= TRACEROUTE_COOLDOWN_SEC
-        dist_km     = entry.dist_km
-
-    if not has_pos:
-        return
-    if pending:
-        log.debug(f"Traceroute ya pendiente para {node_id}, ignorando")
-        return
-    if not cooldown_ok:
-        log.debug(f"Cooldown activo para {node_id} ({elapsed:.0f}s < {TRACEROUTE_COOLDOWN_SEC}s)")
-        return
-
-    priority = dist_km if dist_km is not None else float("inf")
-
-    # put() es atómico: si el nodo ya estaba en cola, no hace nada y devuelve False
-    if not traceroute_queue.put(node_id, priority):
-        log.debug(f"Nodo {node_id} ya en cola, ignorando")
-        return
-
-    # Marcar como pendiente
-    with nodes_lock:
-        if node_id in nodes:
-            nodes[node_id].traceroute_pending = True
-
-    dist_str = f"{priority:.1f} km" if priority != float("inf") else "desconocida"
-    log.info(f"Encolando traceroute para {node_id} (dist={dist_str}, cola: {traceroute_queue.qsize()})")
-
-
-# =============================================================================
-#                    NODEINFO HEARTBEAT — BROADCAST PERIÓDICO
-# =============================================================================
-#
-# Al arrancar y cada NODEINFO_INTERVAL_SEC, enviamos un heartbeat al nodo
-# conectado por serial. Esto lo hace broadcastear su propio NodeInfo al mesh
-# con want_response=True, lo que incentiva a los otros nodos a responder
-# con el suyo (nombre, posición, etc).
-#
-# Mecanismo: ToRadio.Heartbeat(nonce=1) → firmware llama a
-#   NodeInfoModule::sendOurNodeInfo(..., shorterTimeout=true)
-# con ventana de supresión de 60s en lugar de los 10 minutos habituales.
-# Referencia: firmware-develop/mcp-server/tests/mesh/_receive.py::nudge_nodeinfo()
-#
-# =============================================================================
-
-NODEINFO_INTERVAL_SEC = 10 * 60  # cada 10 minutos
-
-
-def send_nodeinfo_heartbeat():
-    """Envía heartbeat para que el nodo broadcastee su NodeInfo al mesh."""
-    with iface_lock:
-        iface = iface_ref
-    if iface is None:
-        log.debug("Heartbeat omitido: sin interfaz")
-        return
-    try:
-        from meshtastic.protobuf import mesh_pb2
-        tr = mesh_pb2.ToRadio()
-        tr.heartbeat.nonce = 1
-        iface._sendToRadio(tr)
-        log.info("NodeInfo heartbeat enviado al mesh")
-    except Exception as e:
-        log.warning(f"Error enviando NodeInfo heartbeat: {e}")
-
-
-def nodeinfo_heartbeat_thread():
-    """
-    Hilo daemon que envía un heartbeat al arrancar y luego cada 10 minutos.
-    Espera a que la interfaz esté disponible antes del primer envío.
-    """
-    # Esperar a que el nodo esté conectado (máx 60s)
-    deadline = now() + 60
-    while now() < deadline:
-        with iface_lock:
-            ready = iface_ref is not None
-        if ready:
-            break
-        time.sleep(2)
-
-    send_nodeinfo_heartbeat()  # envío inicial al arrancar
-
-    while True:
-        time.sleep(NODEINFO_INTERVAL_SEC)
-        send_nodeinfo_heartbeat()
-
-
-# =============================================================================
-#                  TRACEROUTE PERIÓDICO — ciclo cada 5 minutos
-# =============================================================================
-#
-# Además de traceroutear cuando llega un paquete de posición, este hilo
-# revisa periódicamente todos los nodos con GPS conocidos y los reencola
-# si ya pasó el cooldown individual. Así las rutas se mantienen actualizadas
-# aunque los nodos dejen de mandar posición frecuentemente.
-#
-# El cooldown por nodo (TRACEROUTE_COOLDOWN_SEC) evita que se saturen nodos
-# que sí mandan posición seguido. La cola serializada garantiza que nunca
-# hay dos traceroutes en vuelo simultáneos.
-#
-# =============================================================================
-
-def periodic_traceroute_thread():
-    """
-    Hilo daemon que cada TRACEROUTE_PERIODIC_SEC encola traceroutes
-    para todos los nodos con GPS conocidos que hayan superado el cooldown.
-    """
-    # Esperar a que el nodo esté conectado y haya algo de datos antes del primer ciclo
-    time.sleep(TRACEROUTE_PERIODIC_SEC)
-
-    while True:
-        with nodes_lock:
-            nodos_con_gps = [
-                nid for nid, e in nodes.items()
-                if e.lat is not None and e.lon is not None
-            ]
-
-        log.info(f"Ciclo periódico de traceroute: {len(nodos_con_gps)} nodos con GPS")
-
-        encolados = 0
-        for nid in nodos_con_gps:
-            maybe_schedule_traceroute(nid)
-            encolados += 1
-
-        if encolados > 0:
-            log.info(f"Ciclo periódico: {encolados} nodos evaluados para traceroute")
-
-        time.sleep(TRACEROUTE_PERIODIC_SEC)
-
-
-# =============================================================================
-#         REORGANIZACIÓN PERIÓDICA DE LA COLA — ciclo cada 15 minutos
-# =============================================================================
-#
-# La cola de traceroutes prioriza por distancia (dist_km) al momento en que
-# cada nodo fue encolado. Con el tiempo esa distancia puede quedar desactua-
-# lizada (el nodo se movió, o se le resolvió el GPS después de encolarse sin
-# posición). Este hilo recalcula periódicamente la prioridad de todo lo que
-# sigue esperando en la cola y reconstruye el heap, para que la cola siga
-# reflejando "cercanos primero, expandiendo hacia los lejanos" con datos
-# frescos.
-#
-# =============================================================================
-
-TRACEROUTE_QUEUE_REORG_SEC = 15 * 60  # cada 15 minutos
-
-
-def traceroute_queue_reorg_thread():
-    """Hilo daemon que reorganiza la cola de traceroutes por distancia cada TRACEROUTE_QUEUE_REORG_SEC."""
-    while True:
-        time.sleep(TRACEROUTE_QUEUE_REORG_SEC)
-
-        size = traceroute_queue.qsize()
-        if size == 0:
-            continue
-
-        traceroute_queue.reorganize(_node_priority)
-        log.info(f"Cola de traceroute reorganizada por distancia ({size} nodos en espera)")
-
-
-# =============================================================================
 #                       HANDLERS MESHTASTIC
 # =============================================================================
 
@@ -641,56 +240,18 @@ def on_receive(packet: dict, interface):
     if not from_id:
         return
 
-    # ── Traceroute response ──────────────────────────────────────────────────
     decoded  = packet.get("decoded") or {}
     portnum  = decoded.get("portnum", "")
-
-    if portnum == "TRACEROUTE_APP":
-        tr = decoded.get("traceroute") or {}
-
-        def nodeid_to_hex(x):
-            """
-            El SDK puede entregar IDs de nodos intermedios como enteros decimales
-            (ej: 4012112832) o como strings con !hex (ej: !ef23fbc0).
-            Normalizamos todo a formato !hex para que matchee con los nodos del mapa.
-            """
-            try:
-                n = int(x)
-                return f"!{n:08x}"
-            except (ValueError, TypeError):
-                s = str(x)
-                return s if s.startswith("!") else f"!{s}"
-
-        route_fwd  = [nodeid_to_hex(x) for x in tr.get("route",     [])]
-        route_back = [nodeid_to_hex(x) for x in tr.get("routeBack", [])]
-
-        # from_id es el nodo que respondió (el destino original del traceroute)
-        target_id = from_id
-
-        log.info(f"Traceroute response de {target_id}: fwd={route_fwd} back={route_back}")
-
-        with nodes_lock:
-            if target_id in nodes:
-                nodes[target_id].route = RouteInfo(
-                    hops_forward   = route_fwd,
-                    hops_back      = route_back,
-                    hop_count_fwd  = len(route_fwd),
-                    hop_count_back = len(route_back),
-                    timestamp      = now(),
-                )
-        # Empujar al frontend inmediatamente al llegar la respuesta
-        socketio.emit("nodes_update", {"nodes": serialize_nodes(), "status": get_status()})
-        return
 
     # ── NodeInfo — captura nombre y role ────────────────────────────────────
     if portnum == "NODEINFO_APP":
         user = decoded.get("user") or {}
-        role = str(user.get("role") or "")
+        role = user.get("role")
         update_node(
             from_id,
-            short_name = user.get("shortName") or "",
-            long_name  = user.get("longName")  or "",
-            role       = role,
+            short_name = user.get("shortName") or None,
+            long_name  = user.get("longName")  or None,
+            role       = str(role) if role else None,
         )
         log.info(f"NodeInfo de {from_id}: role={role}")
         return
@@ -756,8 +317,8 @@ def on_receive(packet: dict, interface):
 
     update_node(
         from_id,
-        short_name = user.get("shortName") or "",
-        long_name  = user.get("longName")  or "",
+        short_name = user.get("shortName") or None,
+        long_name  = user.get("longName")  or None,
         lat        = lat,
         lon        = lon,
         alt        = alt,
@@ -766,10 +327,6 @@ def on_receive(packet: dict, interface):
         hops       = hops,
         dist_km    = dist_km,
     )
-
-    # Solo disparar traceroute si llegó posición
-    if lat is not None and lon is not None:
-        maybe_schedule_traceroute(from_id)
 
 
 def on_connection_changed(is_connected: bool):
@@ -810,7 +367,7 @@ def meshtastic_thread():
                     nid  = f"!{num:08x}"
                     user = rec.get("user") or {}
                     pos  = rec.get("position") or {}
-                    role = str(user.get("role") or "")
+                    role = user.get("role")
                     lat  = normalize_coord(pos.get("latitude"))
                     lon  = normalize_coord(pos.get("longitude"))
                     dist_km = None
@@ -821,9 +378,9 @@ def meshtastic_thread():
                             pass
                     update_node(
                         nid,
-                        short_name = user.get("shortName") or "",
-                        long_name  = user.get("longName")  or "",
-                        role       = role,
+                        short_name = user.get("shortName") or None,
+                        long_name  = user.get("longName")  or None,
+                        role       = str(role) if role else None,
                         lat        = lat,
                         lon        = lon,
                         dist_km    = dist_km,
@@ -924,55 +481,10 @@ def _csv_safe(value):
     return s
 
 
-@app.get("/export/routes.csv")
-def export_routes_csv():
-    import io
-    import csv
-    import datetime
-
-    rows = []
-    with nodes_lock:
-        for nid, e in nodes.items():
-            if not e.route:
-                continue
-            ts = datetime.datetime.fromtimestamp(e.route.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-            rows.append([
-                ts,
-                _csv_safe(e.node_id),
-                _csv_safe(e.short_name),
-                _csv_safe(e.long_name),
-                _csv_safe(e.role),
-                round(e.lat, 7) if e.lat is not None else "",
-                round(e.lon, 7) if e.lon is not None else "",
-                _csv_safe(" > ".join(e.route.hops_forward) if e.route.hops_forward else "directo"),
-                e.route.hop_count_fwd,
-                _csv_safe(" > ".join(e.route.hops_back) if e.route.hops_back else "directo"),
-                e.route.hop_count_back,
-                e.rssi if e.rssi is not None else "",
-                e.snr  if e.snr  is not None else "",
-                round(e.dist_km, 2) if e.dist_km is not None else "",
-            ])
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow([
-        "timestamp", "node_id", "short_name", "long_name", "role",
-        "lat", "lon",
-        "hops_forward", "hop_count_fwd",
-        "hops_back", "hop_count_back",
-        "rssi", "snr", "dist_km"
-    ])
-    writer.writerows(rows)
-
-    resp = Response(output.getvalue(), mimetype="text/csv; charset=utf-8")
-    resp.headers["Content-Disposition"] = 'attachment; filename="rutas_mesh.csv"'
-    return resp
-
-
 @app.get("/export/nodes.csv")
 def export_nodes_csv():
     """
-    Exporta todos los nodos conocidos (con o sin ruta) como CSV.
+    Exporta todos los nodos conocidos como CSV.
     Incluye lat/lon para permitir cálculo externo de convex hull y cobertura.
     Solo exporta nodos con GPS válido (lat y lon no nulos).
     """
@@ -1064,11 +576,8 @@ def index():
       --text:     #d4d8e8;
       --muted:    #5a6080;
       --accent:   #3b82f6;
-      --fwd:      #3b82f6;   /* azul — ruta ida */
-      --back:     #f97316;   /* naranja — ruta vuelta */
       --ok:       #22c55e;
       --bad:      #ef4444;
-      --pending:  #facc15;
       --mono:     "JetBrains Mono", "Fira Code", ui-monospace, monospace;
       --sans:     "Inter", system-ui, sans-serif;
     }}
@@ -1137,18 +646,48 @@ def index():
     .stat-num  {{ font-size: 22px; font-weight: 700; color: #fff; line-height: 1; }}
     .stat-lbl  {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
 
-    /* ── LEGEND ── */
+    /* ── LEYENDA DEL MAPA ── */
+    .map-legend {{
+      background: rgba(24, 28, 37, .9);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font: 12px var(--sans);
+      line-height: 1.2;
+    }}
+    .map-legend .ml-row {{ display: flex; align-items: center; gap: 8px; padding: 2px 0; }}
+    .map-legend img {{ width: 12px; height: 20px; }}
+
+    /* ── LEGEND / EXPORT ── */
     .legend {{
       display: flex;
-      gap: 16px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
       padding: 10px 16px;
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
     }}
-    .leg-item {{ display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }}
-    .leg-line {{ width: 24px; height: 3px; border-radius: 2px; }}
-    .leg-line.fwd  {{ background: var(--fwd); }}
-    .leg-line.back {{ background: var(--back); }}
+
+    #node-search {{
+      flex: 1;
+      min-width: 0;
+      background: var(--surface);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      border-radius: 4px;
+      padding: 5px 9px;
+      font: 12px var(--sans);
+      outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }}
+    #node-search::placeholder {{ color: var(--muted); }}
+    #node-search:focus {{
+      box-shadow: 0 0 0 2px rgba(59,130,246,.3);
+    }}
+
+    .hidden {{ display: none !important; }}
 
     /* ── LISTA ── */
     .list-label {{
@@ -1180,10 +719,6 @@ def index():
     .node-id    {{ font-family: var(--mono); font-size: 12px; color: var(--accent); }}
     .node-name  {{ font-weight: 600; color: #fff; font-size: 15px; margin: 2px 0; }}
     .node-meta  {{ color: var(--muted); font-size: 13px; }}
-    .node-route {{ font-size: 12px; margin-top: 4px; }}
-    .badge-fwd  {{ color: var(--fwd); }}
-    .badge-back {{ color: var(--back); }}
-    .badge-pending {{ color: var(--pending); }}
     .no-gps     {{ opacity: .55; }}
 
     /* ── POPUP LEAFLET ── */
@@ -1200,17 +735,6 @@ def index():
     .lf-popup .prow:last-child {{ border: none; }}
     .lf-popup .pk    {{ color: #64748b; }}
     .lf-popup .pv    {{ font-weight: 600; color: #0f172a; text-align: right; }}
-    .lf-popup .prfwd {{ color: #2563eb; font-size: 12px; }}
-    .lf-popup .prback{{ color: #ea580c; font-size: 12px; }}
-
-    /* ── MI NODO MARKER ── */
-    .home-icon {{
-      width: 16px; height: 16px;
-      background: var(--ok);
-      border: 2px solid #fff;
-      border-radius: 50%;
-      box-shadow: 0 0 0 3px rgba(34,197,94,.35);
-    }}
 
     /* ── PANEL MENSAJES ── */
     #msg-panel {{
@@ -1281,10 +805,6 @@ def index():
         <div class="stat-num" id="st-gps">0</div>
         <div class="stat-lbl">con GPS</div>
       </div>
-      <div class="stat-box">
-        <div class="stat-num" id="st-routes">0</div>
-        <div class="stat-lbl">rutas</div>
-      </div>
     </div>
     <div class="stats-bar">
       <div class="stat-box">
@@ -1303,26 +823,16 @@ def index():
     </div>
 
     <div class="legend">
-      <div class="leg-item"><div class="leg-line fwd"></div> ida</div>
-      <div class="leg-item"><div class="leg-line back"></div> vuelta</div>
-      <div style="margin-left:auto;display:flex;gap:5px;flex-shrink:0">
-        <a href="/export/routes.csv" download title="Exportar rutas (traceroutes)"
-           style="font-size:11px;color:var(--muted);text-decoration:none;
-                  border:1px solid var(--border);border-radius:4px;padding:2px 8px;
-                  white-space:nowrap;transition:color .15s,border-color .15s"
-           onmouseover="this.style.color='var(--text)';this.style.borderColor='var(--text)'"
-           onmouseout="this.style.color='var(--muted)';this.style.borderColor='var(--border)'">
-          ↓ rutas
-        </a>
-        <a href="/export/nodes.csv" download title="Exportar nodos con GPS"
-           style="font-size:11px;color:var(--muted);text-decoration:none;
-                  border:1px solid var(--border);border-radius:4px;padding:2px 8px;
-                  white-space:nowrap;transition:color .15s,border-color .15s"
-           onmouseover="this.style.color='var(--text)';this.style.borderColor='var(--text)'"
-           onmouseout="this.style.color='var(--muted)';this.style.borderColor='var(--border)'">
-          ↓ nodos
-        </a>
-      </div>
+      <input id="node-search" type="text" placeholder="Buscar nodo…"
+             autocomplete="off" oninput="filterNodeList()">
+      <a href="/export/nodes.csv" download title="Exportar nodos con GPS"
+         style="font-size:11px;color:var(--muted);text-decoration:none;
+                border:1px solid var(--border);border-radius:4px;padding:2px 8px;
+                white-space:nowrap;transition:color .15s,border-color .15s"
+         onmouseover="this.style.color='var(--text)';this.style.borderColor='var(--text)'"
+         onmouseout="this.style.color='var(--muted)';this.style.borderColor='var(--border)'">
+        ↓ nodos
+      </a>
     </div>
 
     <div class="list-label">Nodos escuchados</div>
@@ -1349,15 +859,8 @@ L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
   attribution: '© OpenStreetMap contributors'
 }}).addTo(map);
 
-// Marker de MI nodo (fijo, verde)
-const homeIcon = L.divIcon({{ className: '', html: '<div class="home-icon"></div>', iconSize: [16,16] }});
-L.marker(HOME, {{ icon: homeIcon }})
-  .addTo(map)
-  .bindPopup('<b>Mi nodo</b><br><small>{HOME_LAT}, {HOME_LON}</small>');
-
 // ─── Estado ──────────────────────────────────────────────────────────────────
 const markers = new Map();   // node_id → Leaflet marker
-const routes  = new Map();   // node_id → {{ fwd: Polyline, back: Polyline }}
 let   nodeIndex = {{}};        // snapshot plano: node_id → {{short_name, long_name, lat, lon}}
 
 // ─── Íconos por role — misma gota de Leaflet, distinto color vía filtro CSS ──
@@ -1373,6 +876,9 @@ let   nodeIndex = {{}};        // snapshot plano: node_id → {{short_name, long
 const LEAFLET_MARKER_URL = "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png";
 const LEAFLET_SHADOW_URL = "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png";
 
+const FILTER_ROUTER      = "hue-rotate(-210deg) saturate(2)";
+const FILTER_CLIENT_BASE = "hue-rotate(-150deg) saturate(2) brightness(1.15)";
+
 function markerIcon(role) {{
   const r = (role || "").toUpperCase();
 
@@ -1382,9 +888,9 @@ function markerIcon(role) {{
   // → Amarillo: hue-rotate(-150deg) saturate(2) brightness(1.1)
   let filter = null;
   if (r === "ROUTER" || r === "ROUTER_LATE") {{
-    filter = "hue-rotate(-210deg) saturate(2)";
+    filter = FILTER_ROUTER;
   }} else if (r === "CLIENT_BASE") {{
-    filter = "hue-rotate(-150deg) saturate(2) brightness(1.15)";
+    filter = FILTER_CLIENT_BASE;
   }}
 
   if (!filter) return null;  // null → Leaflet default sin tocar
@@ -1406,6 +912,25 @@ function markerIcon(role) {{
     shadowSize:  [41, 41],
   }});
 }}
+
+// ─── Leyenda de colores de marcadores ────────────────────────────────────────
+const legendCtl = L.control({{ position: "bottomright" }});
+legendCtl.onAdd = function () {{
+  const div = L.DomUtil.create("div", "map-legend");
+  const rows = [
+    [FILTER_ROUTER,      "Router"],
+    [FILTER_CLIENT_BASE, "Client base"],
+    ["none",             "Client / otro"],
+  ];
+  div.innerHTML = rows.map(([f, lbl]) => `
+    <div class="ml-row">
+      <img src="${{LEAFLET_MARKER_URL}}" style="filter:${{f}}" draggable="false"/>
+      <span>${{lbl}}</span>
+    </div>`).join("");
+  L.DomEvent.disableClickPropagation(div);
+  return div;
+}};
+legendCtl.addTo(map);
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function fmtAge(sec) {{
@@ -1430,6 +955,20 @@ function escapeHtml(str) {{
   return div.innerHTML;
 }}
 
+// ─── Buscador de nodos ──────────────────────────────────────────────────────
+let nodeSearchQuery = "";
+
+function matchesSearch(searchable) {{
+  return !nodeSearchQuery || searchable.includes(nodeSearchQuery);
+}}
+
+function filterNodeList() {{
+  nodeSearchQuery = document.getElementById("node-search").value.trim().toLowerCase();
+  for (const row of document.getElementById("list").children) {{
+    row.classList.toggle("hidden", !matchesSearch(row.dataset.search || ""));
+  }}
+}}
+
 function popupHtml(n) {{
   const sn  = escapeHtml(n.short_name) || "—";
   const ln  = escapeHtml(n.long_name)  || "";
@@ -1441,26 +980,6 @@ function popupHtml(n) {{
   const pos  = (n.lat != null && n.lon != null)
     ? n.lat.toFixed(5) + ", " + n.lon.toFixed(5) : "sin posición";
 
-  let routeHtml = "";
-  if (n.traceroute_pending) {{
-    routeHtml = `<div class="prow"><span class="pk">Traceroute</span>
-                 <span class="pv" style="color:#ca8a04">calculando…</span></div>`;
-  }} else if (n.route) {{
-    const fwdHops  = n.route.hops_forward.length  > 0
-      ? n.route.hops_forward.map(resolveHopName).join(" → ") : "directo";
-    const backHops = n.route.hops_back.length > 0
-      ? n.route.hops_back.map(resolveHopName).join(" → ") : "directo";
-    routeHtml = `
-      <div class="prow">
-        <span class="pk prfwd">↗ Ida</span>
-        <span class="pv prfwd">${{fwdHops}}</span>
-      </div>
-      <div class="prow">
-        <span class="pk prback">↙ Vuelta</span>
-        <span class="pv prback">${{backHops}}</span>
-      </div>`;
-  }}
-
   const roleEsc = escapeHtml(n.role);
   return `<div class="lf-popup">
     <div class="pid">${{escapeHtml(n.node_id)}}${{roleEsc ? ' · <span style="color:#94a3b8">' + roleEsc + '</span>' : ""}}</div>
@@ -1471,71 +990,7 @@ function popupHtml(n) {{
     <div class="prow"><span class="pk">Distancia</span><span class="pv">${{dist}}</span></div>
     <div class="prow"><span class="pk">Último</span><span class="pv">${{ago}}</span></div>
     <div class="prow"><span class="pk">Posición</span><span class="pv">${{pos}}</span></div>
-    ${{routeHtml}}
   </div>`;
-}}
-
-// Resuelve el nombre legible de un nodo a partir del nodeIndex.
-// Siempre devuelve texto ya escapado — se usa directamente en innerHTML.
-function resolveHopName(node_id) {{
-  const safeId = escapeHtml(node_id);
-  const info = nodeIndex[node_id];
-  if (!info) return safeId;
-  return escapeHtml(info.short_name) || escapeHtml(info.long_name) || safeId;
-}}
-
-function drawRoutes(n) {{
-  // Limpiar rutas anteriores de este nodo
-  if (routes.has(n.node_id)) {{
-    const old = routes.get(n.node_id);
-    if (old.fwd)  map.removeLayer(old.fwd);
-    if (old.back) map.removeLayer(old.back);
-    routes.delete(n.node_id);
-  }}
-
-  if (!n.route || n.lat == null || n.lon == null) return;
-
-  const dest = [n.lat, n.lon];
-
-  // Construir labels con nombres resueltos (todos los saltos, tengan GPS o no)
-  function buildLabel(hops, prefix) {{
-    if (hops.length === 0) return prefix + ": directo";
-    return prefix + ": " + hops.map(resolveHopName).join(" → ");
-  }}
-
-  const fwdLabel  = buildLabel(n.route.hops_forward, "Ida");
-  const backLabel = buildLabel(n.route.hops_back,    "Vuelta");
-
-  // Construir lista de coordenadas para una ruta:
-  // Incluye solo los nodos intermedios que tienen GPS conocido (Opción A).
-  // Los que no tienen GPS se omiten del trazado pero siguen en el tooltip.
-  function buildCoords(hops, origin, destination, off) {{
-    const pts = [origin];
-    for (const hop_id of hops) {{
-      const info = nodeIndex[hop_id];
-      if (info && info.lat != null && info.lon != null) {{
-        pts.push([info.lat + off, info.lon + off]);
-      }}
-    }}
-    pts.push(destination);
-    return pts;
-  }}
-
-  // Offset mínimo para que ida y vuelta no se superpongan exactamente
-  const OFF = 0.00008;
-
-  const fwdCoords  = buildCoords(n.route.hops_forward, HOME,                    [dest[0]+OFF, dest[1]+OFF],  OFF);
-  const backCoords = buildCoords(n.route.hops_back,    [dest[0]-OFF, dest[1]-OFF], HOME,                   -OFF);
-
-  const fwdLine = L.polyline(fwdCoords,
-    {{ color: '#3b82f6', weight: 3, opacity: .85 }}
-  ).addTo(map).bindTooltip(fwdLabel, {{ sticky: true }});
-
-  const backLine = L.polyline(backCoords,
-    {{ color: '#f97316', weight: 3, opacity: .85, dashArray: '6 4' }}
-  ).addTo(map).bindTooltip(backLabel, {{ sticky: true }});
-
-  routes.set(n.node_id, {{ fwd: fwdLine, back: backLine }});
 }}
 
 function renderNodes(data) {{
@@ -1553,12 +1008,10 @@ function renderNodes(data) {{
   // Stats
   const total  = data.length;
   const withGPS = data.filter(n => n.lat != null && n.lon != null).length;
-  const withRoute = data.filter(n => n.route != null).length;
   document.getElementById("st-total").textContent  = total;
   document.getElementById("st-gps").textContent    = withGPS;
-  document.getElementById("st-routes").textContent = withRoute;
 
-  // Markers + rutas
+  // Markers
   const seen = new Set();
   for (const n of data) {{
     if (n.lat == null || n.lon == null) continue;
@@ -1584,7 +1037,6 @@ function renderNodes(data) {{
         if (entry.mk) entry.role = n.role || "";
       }}
     }}
-    drawRoutes(n);
   }}
 
   // Limpiar markers de nodos que desaparecieron
@@ -1593,13 +1045,6 @@ function renderNodes(data) {{
       const mk = entry.mk || entry;
       map.removeLayer(mk);
       markers.delete(id);
-      if (routes.has(id)) {{
-        const r = routes.get(id);
-        if (r.fwd)  map.removeLayer(r.fwd);
-        if (r.back) map.removeLayer(r.back);
-        routes.delete(id);
-      }}
-
     }}
   }}
 
@@ -1616,19 +1061,14 @@ function renderNodes(data) {{
     const hops    = n.hops  != null ? n.hops              : "?";
     const dist    = n.dist_km != null ? Math.round(n.dist_km) + " km" : "?";
 
-    let routeLine = "";
-    if (n.traceroute_pending) {{
-      routeLine = `<span class="badge-pending">⏳ traceroute…</span>`;
-    }} else if (n.route) {{
-      routeLine = `<span class="badge-fwd">↗${{n.route.hop_count_fwd}} saltos</span>
-                   <span class="badge-back"> ↙${{n.route.hop_count_back}} saltos</span>`;
-    }}
-
     const safeNodeId = escapeHtml(n.node_id);
     const safeName    = escapeHtml(n.short_name) || escapeHtml(n.long_name) || "(sin nombre)";
 
+    const searchable = (n.node_id + " " + n.short_name + " " + n.long_name).toLowerCase();
+
     const div = document.createElement("div");
-    div.className = "node-row" + (hasPos ? "" : " no-gps");
+    div.className = "node-row" + (hasPos ? "" : " no-gps") + (matchesSearch(searchable) ? "" : " hidden");
+    div.dataset.search = searchable;
     div.innerHTML = `
       <div class="node-id">${{safeNodeId}}</div>
       <div class="node-name">${{safeName}}</div>
@@ -1636,7 +1076,6 @@ function renderNodes(data) {{
         ${{ago}} · RSSI ${{rssi}} · SNR ${{snr}} · H:${{hops}} · ${{dist}}
         ${{hasPos ? "" : " · <em>sin GPS</em>"}}
       </div>
-      ${{routeLine ? '<div class="node-route">' + routeLine + '</div>' : ""}}
     `;
     if (hasPos) {{
       div.onclick = () => {{
@@ -1778,129 +1217,31 @@ setInterval(poll, {int(POLL_REFRESH_SEC * 1000)});
 
 
 # =============================================================================
-#                        BACKUP DE ESTADO PERIÓDICO
+#                   RESET PERIÓDICO DE LA NODEDB LOCAL
 # =============================================================================
 #
-# El reinicio del proceso lo maneja systemd (Restart=always en el .service).
-# El watchdog interno fue eliminado porque causaba doble instancia al
-# interactuar con el reinicio automático de systemd a medianoche.
-#
-# En su lugar, el backup se guarda periódicamente cada 15 minutos para
-# que al reiniciar (por systemd o manual) se restaure el estado reciente.
+# Cada NODEDB_RESET_INTERVAL_SEC le pedimos al nodo conectado por serial que
+# resetee su propia NodeDB (comando administrativo local, no viaja por RF).
+# Así no acumula indefinidamente nodos/posiciones viejas en el firmware.
+# El estado de la app (nodes dict) no se toca acá — se maneja con su propio
+# pruning (prune_nodes) y se repuebla de entrada desde nodesByNum al reconectar.
 #
 # =============================================================================
 
-BACKUP_INTERVAL_SEC = 15 * 60  # guardar estado cada 15 minutos
-
-
-def save_state_backup():
-    """
-    Guarda el estado actual de nodos (con rutas) en BACKUP_FILE como JSON.
-    """
-    import json as _json
-    try:
-        data = []
-        with nodes_lock:
-            for nid, e in nodes.items():
-                entry = {
-                    "node_id":    e.node_id,
-                    "short_name": e.short_name,
-                    "long_name":  e.long_name,
-                    "lat":        e.lat,
-                    "lon":        e.lon,
-                    "alt":        e.alt,
-                    "role":       e.role,
-                    "rssi":       e.rssi,
-                    "snr":        e.snr,
-                    "hops":       e.hops,
-                    "dist_km":    e.dist_km,
-                    "last_seen":  e.last_seen,
-                    "route":      None,
-                }
-                if e.route:
-                    entry["route"] = {
-                        "hops_forward":   e.route.hops_forward,
-                        "hops_back":      e.route.hops_back,
-                        "hop_count_fwd":  e.route.hop_count_fwd,
-                        "hop_count_back": e.route.hop_count_back,
-                        "timestamp":      e.route.timestamp,
-                    }
-                data.append(entry)
-
-        with open(BACKUP_FILE, "w", encoding="utf-8") as f:
-            _json.dump({"saved_at": now(), "nodes": data}, f, ensure_ascii=False, indent=2)
-
-        log.info(f"Backup guardado: {len(data)} nodos → {BACKUP_FILE}")
-    except Exception as e:
-        log.error(f"Error guardando backup: {e}")
-
-
-def load_state_backup():
-    """
-    Carga el backup JSON al arrancar. Restaura nodos y rutas en memoria.
-    Si el archivo no existe o está corrupto, arranca limpio.
-    """
-    import json as _json
-    if not _os.path.exists(BACKUP_FILE):
-        log.info("Sin backup previo, arrancando limpio")
-        return
-
-    try:
-        with open(BACKUP_FILE, "r", encoding="utf-8") as f:
-            data = _json.load(f)
-
-        saved_at = data.get("saved_at", 0)
-        age_h    = (now() - saved_at) / 3600
-        entries  = data.get("nodes", [])
-
-        if (now() - saved_at) > PRUNE_AFTER_SEC:
-            log.info(f"Backup demasiado viejo ({age_h:.1f}h), ignorando")
-            return
-
-        loaded = 0
-        with nodes_lock:
-            for e in entries:
-                nid = e.get("node_id", "")
-                if not nid:
-                    continue
-                entry = NodeEntry(node_id=nid)
-                entry.short_name = e.get("short_name") or ""
-                entry.long_name  = e.get("long_name")  or ""
-                entry.lat        = e.get("lat")
-                entry.lon        = e.get("lon")
-                entry.alt        = e.get("alt")
-                entry.role       = e.get("role")       or ""
-                entry.rssi       = e.get("rssi")
-                entry.snr        = e.get("snr")
-                entry.hops       = e.get("hops")
-                entry.dist_km    = e.get("dist_km")
-                entry.last_seen  = e.get("last_seen")  or now()
-
-                r = e.get("route")
-                if r:
-                    entry.route = RouteInfo(
-                        hops_forward   = r.get("hops_forward",  []),
-                        hops_back      = r.get("hops_back",     []),
-                        hop_count_fwd  = r.get("hop_count_fwd",  0),
-                        hop_count_back = r.get("hop_count_back", 0),
-                        timestamp      = r.get("timestamp",      0.0),
-                    )
-                nodes[nid] = entry
-                loaded += 1
-
-        log.info(f"Backup restaurado: {loaded} nodos (guardado hace {age_h:.1f}h)")
-    except Exception as e:
-        log.error(f"Error cargando backup: {e}")
-
-
-def backup_thread():
-    """
-    Guarda el estado periódicamente cada BACKUP_INTERVAL_SEC.
-    Reemplaza al watchdog interno — systemd maneja los reinicios.
-    """
+def nodedb_reset_thread():
+    """Hilo daemon que resetea la NodeDB del nodo local cada 72 horas."""
     while True:
-        time.sleep(BACKUP_INTERVAL_SEC)
-        save_state_backup()
+        time.sleep(NODEDB_RESET_INTERVAL_SEC)
+        with iface_lock:
+            iface = iface_ref
+        if iface is None:
+            log.debug("Reset de NodeDB omitido: sin interfaz")
+            continue
+        try:
+            iface.localNode.resetNodeDb()
+            log.info("NodeDB del nodo local reseteada")
+        except Exception as e:
+            log.warning(f"Error reseteando NodeDB: {e}")
 
 
 # =============================================================================
@@ -1908,32 +1249,13 @@ def backup_thread():
 # =============================================================================
 
 def main():
-    # Restaurar estado desde backup si existe
-    load_state_backup()
-
     # Hilo de conexión Meshtastic
     t_mesh = threading.Thread(target=meshtastic_thread, daemon=True)
     t_mesh.start()
 
-    # Worker serializado de traceroutes (único hilo, procesa de a uno)
-    t_tr = threading.Thread(target=traceroute_worker, daemon=True, name="traceroute-worker")
-    t_tr.start()
-
-    # Heartbeat periódico: NodeInfo broadcast al arrancar y cada 10 minutos
-    t_hb = threading.Thread(target=nodeinfo_heartbeat_thread, daemon=True, name="nodeinfo-heartbeat")
-    t_hb.start()
-
-    # Traceroute periódico: re-traza todos los nodos con GPS cada 5 minutos
-    t_ptr = threading.Thread(target=periodic_traceroute_thread, daemon=True, name="traceroute-periodic")
-    t_ptr.start()
-
-    # Reorganización de la cola de traceroutes por distancia cada 15 minutos
-    t_reorg = threading.Thread(target=traceroute_queue_reorg_thread, daemon=True, name="traceroute-queue-reorg")
-    t_reorg.start()
-
-    # Backup periódico cada 15 minutos (systemd maneja los reinicios)
-    t_bk = threading.Thread(target=backup_thread, daemon=True, name="backup")
-    t_bk.start()
+    # Reset de NodeDB local cada 72 horas
+    t_ndb = threading.Thread(target=nodedb_reset_thread, daemon=True, name="nodedb-reset")
+    t_ndb.start()
 
     log.info(f"Servidor en https://{BIND_HOST}:{BIND_PORT}")
     import os as _ssl_os
