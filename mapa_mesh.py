@@ -6,8 +6,13 @@
 # Muestra nodos Meshtastic con GPS en un mapa local.
 # =============================================================================
 
+import os
+import json
 import time
 import math
+import queue
+import signal
+import statistics
 import threading
 import logging
 import logging.handlers
@@ -48,8 +53,8 @@ BIND_HOST     = "0.0.0.0"
 BIND_PORT     = 8080
 
 # Coordenadas de TU nodo (sin GPS — editá esto cada vez que cambies de lugar)
-HOME_LAT      = -34.606615
-HOME_LON      = -58.4355
+HOME_LAT      = -34.6037   # editá con la ubicación de tu nodo
+HOME_LON      = -58.3816
 
 # Centro inicial del mapa y zoom
 MAP_CENTER_LAT  = HOME_LAT
@@ -63,12 +68,74 @@ PRUNE_AFTER_SEC = 36 * 60 * 60
 # después de N horas — el nodo sigue en la lista, pero el pin desaparece.
 GPS_STALE_AFTER_SEC = 36 * 60 * 60
 
+# Ranking "nodo más viajero" (km recorridos = distancia acumulada entre fixes).
+# Filtros para que el número tenga sentido:
+#   • TRAVEL_MIN_MOVE_M: tramos más cortos que esto se consideran jitter de GPS
+#     y NO se suman (un nodo quieto baila unos metros entre fixes).
+#   • TRAVEL_MAX_GAP_SEC: si entre dos fixes pasó más tiempo que esto, no se
+#     suma ese tramo — el nodo "reapareció" lejos sin que lo viéramos moverse.
+TRAVEL_MIN_MOVE_M  = 30
+TRAVEL_MAX_GAP_SEC = 60 * 60
+
 # Resetear la NodeDB del nodo local (conectado por serial) cada N horas,
 # para no acumular indefinidamente nodos/posiciones viejas en el firmware.
 NODEDB_RESET_INTERVAL_SEC = 72 * 60 * 60
 
+# =============================================================================
+#         AUDITORÍA DE POSICIONES (POSITION_APP) — "GPS al pedo" vs real
+# =============================================================================
+# Diagnóstico de channel utilization: distingue nodos que inundan la red con
+# POSITION_APP sin moverse de los que realmente se desplazan. Cada POSITION_APP
+# se persiste en un archivo JSON-lines aparte (sobrevive al reinicio cada ~6 h);
+# el endpoint /export/gps_audit.csv calcula métricas y clasifica por nodo.
+#
+# Todos los umbrales están acá arriba para tocarlos sin bucear el código.
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+GPS_AUDIT_FILE           = os.path.join(_HERE, "gps_audit.jsonl")  # un JSON por línea
+GPS_AUDIT_RETENTION_DAYS = 7                 # se descartan registros más viejos
+GPS_AUDIT_QUEUE_MAX      = 20000             # cola en memoria (si se llena, se descarta)
+GPS_AUDIT_DEFAULT_WINDOW = "24h"
+GPS_AUDIT_WINDOWS        = {                  # ?window=... aceptados
+    "6h": 6 * 3600,
+    "24h": 24 * 3600,
+    "7d": 7 * 86400,
+}
+# Acceso: por defecto solo 127.0.0.1. Si se setea un token (no vacío), también
+# responde con ?token=<GPS_AUDIT_TOKEN> desde cualquier IP. Expone patrones de
+# movimiento de terceros: no lo abras sin querer.
+GPS_AUDIT_TOKEN          = ""
+
+# Umbrales de clasificación
+AUDIT_FULL_PRECISION_BITS = 30      # ≥ esto (de 32) se considera "precisión completa"
+AUDIT_JITTER_M            = 50.0    # con precisión completa, movimiento < esto = ruido
+AUDIT_MIN_POS             = 6       # menos posiciones espontáneas → "insuficiente"
+AUDIT_MIN_HOURS           = 3.0     # menos horas observadas → "insuficiente" (si no es móvil)
+AUDIT_RATE_SPAM           = 2.0     # pos/h por encima = candidato a "gps_al_pedo"
+AUDIT_MAX_SPEED_KMH       = 200.0   # tramo más rápido que esto = "salto_imposible"
+AUDIT_MOVIL_NET_M         = 500.0   # desplazamiento neto con precisión completa → móvil
+AUDIT_INDET_CELL_M        = 1000.0  # celda mayor a esto y sin cambio → "indeterminado"
+AUDIT_GAP_SEC             = 3600    # tramos con hueco mayor a esto no cuentan
+
 # Intervalo de polling del frontend (segundos)
 POLL_REFRESH_SEC = 10
+
+# Nodos cuyo channel utilization (chutil) se promedia en el panel de estadísticas
+# (id → nombre de referencia, solo para el tooltip del panel)
+CHUTIL_AVG_NODES = {
+    "!b03bf066": "BMCC",
+    "!7bd03b78": "Pupila",
+    "!37d0a4a4": "LU5AGQ",
+    "!699c2ed4": "Inx4",
+    "!735d0a95": "T4BV",
+    "!5c6a22c4": "LW4DEV",
+    "!b6fc932b": "Pelky",
+    "!3ccdc9c7": "LU1DBQ",
+    "!a35a61a8": "Gliptomesh_base",
+    "!a0481aef": "Colegiales 1",
+    "!ef23fbc0": "Tortuga",
+}
 
 # =============================================================================
 #                               MODELO DE DATOS
@@ -93,12 +160,22 @@ class NodeEntry:
     lon:        Optional[float] = None
     alt:        Optional[float] = None
     last_seen:  float         = 0.0
+    first_seen: float         = 0.0   # primera vez que se vio el nodo en esta sesión (para tasa pqts/h)
     last_gps_seen: float      = 0.0   # último fix de posición válido (distinto de last_seen)
     rssi:       Optional[float] = None
     snr:        Optional[float] = None
     hops:       Optional[int]   = None
     dist_km:    Optional[float] = None
     role:       str           = ""   # ROUTER, ROUTER_LATE, CLIENT_MUTE, CLIENT, CLIENT_HIDDEN, etc.
+    packets:    int           = 0    # paquetes recibidos de este nodo en esta sesión
+    tel_packets: int          = 0    # paquetes de telemetría (TELEMETRY_APP) esta sesión
+    gps_packets: int          = 0    # paquetes de posición/GPS (POSITION_APP) esta sesión
+    info_packets: int         = 0    # paquetes de NodeInfo (NODEINFO_APP) esta sesión
+    traceroute_reqs: int      = 0    # traceroutes ORIGINADOS por este nodo, oídos por aire (recepción; no requiere TX)
+    dist_traveled_km: float   = 0.0  # km recorridos (distancia acumulada entre fixes) esta sesión
+    ch_util:    Optional[float] = None  # channel utilization (%) — última lectura
+    chutil_sum: float         = 0.0  # acumulador para el promedio de chutil de la sesión
+    chutil_n:   int           = 0    # cantidad de lecturas de chutil acumuladas
 
 
 # =============================================================================
@@ -117,6 +194,15 @@ state_lock    = threading.Lock()
 last_packet_ts = 0.0
 connected      = False
 last_error     = ""
+
+# Contadores de tráfico de la sesión (protegidos por state_lock)
+pkt_known_msgs = 0   # mensajes de texto en canales que SÍ podemos descifrar
+pkt_unknown_ch = 0   # paquetes cifrados de canales cuya clave NO tenemos
+pkt_other      = 0   # resto de paquetes descifrados (posición, NodeInfo, telemetría…)
+
+# ID del nodo local (conectado por serial). Se excluye del panel de estadísticas
+# porque su tráfico propio distorsionaría los totales. None hasta conectar.
+local_node_id: Optional[str] = None
 
 # Referencia global a la interfaz Meshtastic
 iface_lock  = threading.Lock()
@@ -162,15 +248,56 @@ def update_node(node_id: str, **kwargs):
     with nodes_lock:
         entry = nodes.get(node_id)
         if not entry:
-            entry = NodeEntry(node_id=node_id, last_seen=now())
+            entry = NodeEntry(node_id=node_id, last_seen=now(), first_seen=now())
             nodes[node_id] = entry
+        # Acumular km recorridos: distancia entre la posición previa y la nueva,
+        # filtrando jitter de GPS (tramos muy cortos) y "saltos" tras un hueco
+        # largo sin fixes. Se calcula ANTES de sobrescribir la posición vieja.
+        new_lat = kwargs.get("lat")
+        new_lon = kwargs.get("lon")
+        if (new_lat is not None and new_lon is not None
+                and entry.lat is not None and entry.lon is not None):
+            try:
+                tramo_km = haversine_km(entry.lat, entry.lon, new_lat, new_lon)
+                gap = now() - entry.last_gps_seen
+                if tramo_km * 1000 >= TRAVEL_MIN_MOVE_M and gap <= TRAVEL_MAX_GAP_SEC:
+                    entry.dist_traveled_km += tramo_km
+            except Exception:
+                pass
+
         for k, v in kwargs.items():
             if hasattr(entry, k) and v is not None:
                 setattr(entry, k, v)
         entry.last_seen = now()
         if kwargs.get("lat") is not None and kwargs.get("lon") is not None:
             entry.last_gps_seen = entry.last_seen
+        # Acumular chutil para el promedio de la sesión por nodo
+        cu = kwargs.get("ch_util")
+        if cu is not None:
+            entry.chutil_sum += cu
+            entry.chutil_n   += 1
     return entry
+
+
+def bump_packets(node_id: str, portnum: str = ""):
+    """Cuenta un paquete recibido de node_id (crea el nodo si no existía).
+
+    Además lleva contadores por tipo para los rankings "top telemetría" y
+    "top GPS" del panel de estadísticas.
+    """
+    with nodes_lock:
+        entry = nodes.get(node_id)
+        if not entry:
+            entry = NodeEntry(node_id=node_id, last_seen=now(), first_seen=now())
+            nodes[node_id] = entry
+        entry.packets += 1
+        if portnum == "TELEMETRY_APP":
+            entry.tel_packets += 1
+        elif portnum == "POSITION_APP":
+            entry.gps_packets += 1
+        elif portnum == "NODEINFO_APP":
+            entry.info_packets += 1
+        entry.last_seen = now()
 
 
 def prune_nodes():
@@ -206,6 +333,7 @@ def serialize_nodes() -> list:
                 "hops":        e.hops,
                 "dist_km":     e.dist_km,
                 "role":        e.role,
+                "packets":     e.packets,
             }
             result.append(d)
     return result
@@ -231,7 +359,7 @@ def serialize_messages() -> list:
 # =============================================================================
 
 def on_receive(packet: dict, interface):
-    global last_packet_ts
+    global last_packet_ts, pkt_known_msgs, pkt_unknown_ch, pkt_other
 
     with state_lock:
         last_packet_ts = now()
@@ -242,6 +370,39 @@ def on_receive(packet: dict, interface):
 
     decoded  = packet.get("decoded") or {}
     portnum  = decoded.get("portnum", "")
+
+    # Contar el paquete (cualquier tipo) para la estadística de nodo más activo,
+    # y por tipo (telemetría / GPS) para los rankings top-3
+    bump_packets(from_id, portnum)
+
+    # Auditoría de posiciones: persistir cada POSITION_APP (no bloquea; usa cola)
+    if portnum == "POSITION_APP":
+        audit_enqueue_position(packet)
+
+    # Traceroute: contamos los que ORIGINA cada nodo (request, sin requestId).
+    # Es recepción pura: oímos el paquete por aire aunque nuestro TX esté apagado.
+    # La respuesta (que SÍ trae requestId) no se cuenta para no duplicar.
+    # Solo se cuentan si el nodo local es destino del traceroute (con TX on el
+    # firmware entrega el request al cliente); traceroutes entre terceros no llegan.
+    if portnum == "TRACEROUTE_APP" and not decoded.get("requestId"):
+        with nodes_lock:
+            e = nodes.get(from_id)
+            if e is not None:
+                e.traceroute_reqs += 1
+
+    # ── Clasificación del paquete para estadísticas de tráfico ───────────────
+    #   • TEXT_MESSAGE_APP descifrado → mensaje de canal conocido (tenemos la clave)
+    #   • sin 'decoded' → paquete cifrado de un canal cuya clave no tenemos
+    #   • cualquier otro portnum descifrado → "resto" (posición, NodeInfo, etc.)
+    with state_lock:
+        is_local = (local_node_id is not None and from_id == local_node_id)
+        if not is_local:
+            if portnum == "TEXT_MESSAGE_APP":
+                pkt_known_msgs += 1
+            elif decoded:
+                pkt_other += 1
+            else:
+                pkt_unknown_ch += 1
 
     # ── NodeInfo — captura nombre y role ────────────────────────────────────
     if portnum == "NODEINFO_APP":
@@ -308,6 +469,12 @@ def on_receive(packet: dict, interface):
     lon = normalize_coord(pos.get("longitude"))
     alt = float(pos.get("altitude")) if pos.get("altitude") is not None else None
 
+    # Channel utilization desde telemetría (TELEMETRY_APP → deviceMetrics)
+    tel = decoded.get("telemetry") or {}
+    dm  = tel.get("deviceMetrics") or {}
+    chu = dm.get("channelUtilization")
+    ch_util = float(chu) if chu is not None else None
+
     dist_km = None
     if lat is not None and lon is not None:
         try:
@@ -326,6 +493,7 @@ def on_receive(packet: dict, interface):
         snr        = float(snr)  if snr  is not None else None,
         hops       = hops,
         dist_km    = dist_km,
+        ch_util    = ch_util,
     )
 
 
@@ -340,7 +508,7 @@ def on_connection_changed(is_connected: bool):
 # =============================================================================
 
 def meshtastic_thread():
-    global iface_ref, last_error
+    global iface_ref, last_error, local_node_id
 
     while True:
         try:
@@ -360,6 +528,15 @@ def meshtastic_thread():
             on_connection_changed(True)
             log.info("Conectado a Meshtastic.")
 
+            # Identificar el nodo local para excluirlo del panel de estadísticas
+            try:
+                my_num = iface.myInfo.my_node_num
+                with state_lock:
+                    local_node_id = f"!{my_num:08x}"
+                log.info(f"Nodo local: {local_node_id}")
+            except Exception as e:
+                log.warning(f"No se pudo determinar el nodo local: {e}")
+
             # Cargar datos iniciales desde la base de nodos local del dispositivo
             try:
                 nodes_db = iface.nodesByNum or {}
@@ -376,6 +553,8 @@ def meshtastic_thread():
                             dist_km = haversine_km(HOME_LAT, HOME_LON, lat, lon)
                         except Exception:
                             pass
+                    dm  = rec.get("deviceMetrics") or {}
+                    chu = dm.get("channelUtilization")
                     update_node(
                         nid,
                         short_name = user.get("shortName") or None,
@@ -384,6 +563,7 @@ def meshtastic_thread():
                         lat        = lat,
                         lon        = lon,
                         dist_km    = dist_km,
+                        ch_util    = float(chu) if chu is not None else None,
                     )
                 log.info(f"Cargados {len(nodes_db)} nodos desde nodesByNum")
             except Exception as e:
@@ -432,13 +612,69 @@ _reuse = getattr(_socket, "SO_REUSEPORT", None) or _socket.SO_REUSEADDR
 def get_status() -> dict:
     with state_lock:
         age = (now() - last_packet_ts) if last_packet_ts else None
+        known_msgs = pkt_known_msgs
+        unknown_ch = pkt_unknown_ch
+        other_pkts = pkt_other
 
     # RSSI y SNR promedio de nodos con datos
     rssi_vals, snr_vals = [], []
+    top_active = None
     with nodes_lock:
         for e in nodes.values():
             if e.rssi is not None: rssi_vals.append(e.rssi)
             if e.snr  is not None: snr_vals.append(e.snr)
+
+        # Nodo más activo (mayor cantidad de paquetes recibidos esta sesión),
+        # excluyendo el nodo local conectado por serial.
+        top = max(
+            (e for e in nodes.values() if e.node_id != local_node_id),
+            key=lambda e: e.packets,
+            default=None,
+        )
+        if top is not None and top.packets > 0:
+            top_active = {
+                "node_id": top.node_id,
+                "name":    top.short_name or top.long_name or top.node_id,
+                "packets": top.packets,
+            }
+
+        # Top 3 de nodos que más telemetría / GPS mandan (excluye el nodo local)
+        def _ranking(attr, per_hour=False):
+            cands = sorted(
+                (e for e in nodes.values()
+                 if e.node_id != local_node_id and getattr(e, attr) > 0),
+                key=lambda e: getattr(e, attr),
+                reverse=True,
+            )[:3]
+            out = []
+            for e in cands:
+                v = getattr(e, attr)
+                rec = {
+                    "node_id": e.node_id,
+                    "name":    e.short_name or e.long_name or e.node_id,
+                    # redondea los valores flotantes (ej. km) para mostrar
+                    "packets": round(v, 1) if isinstance(v, float) else v,
+                }
+                if per_hour:
+                    # tasa paquetes/hora sobre el tiempo que el nodo lleva visto
+                    # esta sesión; piso de 1 min para no inflar nodos recién vistos
+                    hrs = max((now() - e.first_seen) / 3600.0, 1 / 60.0) if e.first_seen else None
+                    rec["pph"] = round(v / hrs, 1) if hrs else None
+                out.append(rec)
+            return out
+
+        top_tel    = _ranking("tel_packets", per_hour=True)
+        top_gps    = _ranking("gps_packets", per_hour=True)
+        top_info   = _ranking("info_packets", per_hour=True)
+        top_travel = _ranking("dist_traveled_km")
+        top_traceroute = _ranking("traceroute_reqs")
+
+        # Promedio de channel utilization (de la sesión) por cada nodo seleccionado
+        chutil_nodes = []
+        for nid, name in CHUTIL_AVG_NODES.items():
+            e = nodes.get(nid)
+            avg = round(e.chutil_sum / e.chutil_n, 1) if (e and e.chutil_n > 0) else None
+            chutil_nodes.append({"node_id": nid, "name": name, "avg": avg})
 
     avg_rssi = round(sum(rssi_vals) / len(rssi_vals), 1) if rssi_vals else None
     avg_snr  = round(sum(snr_vals)  / len(snr_vals),  1) if snr_vals  else None
@@ -462,7 +698,397 @@ def get_status() -> dict:
         "avg_snr":             avg_snr,
         "msgs_24h":            msgs_24h,
         "viewers":             viewers,
+        "top_active":          top_active,
+        "top_tel":             top_tel,
+        "top_gps":             top_gps,
+        "top_info":            top_info,
+        "top_travel":          top_travel,
+        "top_traceroute":      top_traceroute,
+        "pkt_known_msgs":      known_msgs,
+        "pkt_unknown_ch":      unknown_ch,
+        "pkt_other":           other_pkts,
+        "chutil_nodes":        chutil_nodes,
     }
+
+
+# =============================================================================
+#              AUDITORÍA DE POSICIONES — captura, persistencia, análisis
+# =============================================================================
+
+_audit_q: "queue.Queue[dict]" = queue.Queue(maxsize=GPS_AUDIT_QUEUE_MAX)
+_audit_file_lock = threading.Lock()   # serializa lecturas/escrituras del archivo
+_audit_dropped = 0                    # registros perdidos por cola llena
+_audit_last_prune = 0.0
+
+
+def node_id_from_num(num) -> Optional[str]:
+    """ID canónico de un nodo a partir del entero `from` del paquete."""
+    if num is None:
+        return None
+    try:
+        return f"!{int(num) & 0xFFFFFFFF:08x}"
+    except (TypeError, ValueError):
+        return None
+
+
+def audit_enqueue_position(packet: dict):
+    """Encola un POSITION_APP para persistir. NO bloquea on_receive: si la cola
+    está llena descarta el registro y lleva la cuenta. Nunca lanza."""
+    global _audit_dropped
+    try:
+        decoded = packet.get("decoded") or {}
+        pos = decoded.get("position") or {}
+        nid = node_id_from_num(packet.get("from"))
+        if nid is None:
+            return  # sin entero `from` no hay nodo que auditar
+
+        def g(*keys):
+            for k in keys:
+                v = pos.get(k)
+                if v is not None:
+                    return v
+            return None
+
+        # requestId presente = este paquete es RESPUESTA a un pedido de posición
+        req_id = decoded.get("requestId") if decoded.get("requestId") else None
+        rec = {
+            "ts":              round(now(), 2),
+            "node_id":         nid,
+            "lat_i":           g("latitudeI", "latitude_i"),
+            "lon_i":           g("longitudeI", "longitude_i"),
+            "precision_bits":  g("precisionBits", "precision_bits"),
+            "location_source": g("locationSource", "location_source"),
+            "fix_time":        g("time", "timestamp"),
+            "sats":            g("satsInView", "sats_in_view"),
+            "pdop":            g("PDOP", "pdop"),
+            "hdop":            g("HDOP", "hdop"),
+            "fix_quality":     g("fixQuality", "fix_quality"),
+            "fix_type":        g("fixType", "fix_type"),
+            "ground_speed":    g("groundSpeed", "ground_speed"),
+            "ground_track":    g("groundTrack", "ground_track"),
+            "seq":             g("seqNumber", "seq_number"),
+            "hop_start":       packet.get("hopStart"),
+            "hop_limit":       packet.get("hopLimit"),
+            "rx_snr":          packet.get("rxSnr"),
+            "is_response":     req_id is not None,
+            "request_id":      req_id,
+            "want_response":   bool(decoded.get("wantResponse")),
+        }
+        _audit_q.put_nowait(rec)
+    except queue.Full:
+        _audit_dropped += 1
+    except Exception as e:
+        log.debug(f"audit_enqueue_position error: {e}")
+
+
+def _audit_write_recs(recs: list):
+    """Agrega una lista de registros al archivo JSONL (1 por línea)."""
+    if not recs:
+        return
+    with _audit_file_lock:
+        with open(GPS_AUDIT_FILE, "a", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+
+
+def _audit_prune_file():
+    """Reescribe el archivo descartando registros más viejos que la retención."""
+    global _audit_last_prune
+    cutoff = now() - GPS_AUDIT_RETENTION_DAYS * 86400
+    with _audit_file_lock:
+        if not os.path.exists(GPS_AUDIT_FILE):
+            _audit_last_prune = now()
+            return
+        kept = []
+        try:
+            with open(GPS_AUDIT_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    if r.get("ts", 0) >= cutoff:
+                        kept.append(line)
+        except Exception as e:
+            log.warning(f"audit prune: error leyendo {GPS_AUDIT_FILE}: {e}")
+            return
+        tmp = GPS_AUDIT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(kept) + ("\n" if kept else ""))
+        os.replace(tmp, GPS_AUDIT_FILE)
+    _audit_last_prune = now()
+    log.info(f"audit prune: quedan {len(kept)} registros de posición")
+
+
+def audit_writer_thread():
+    """Hilo escritor: drena la cola en lotes y persiste a disco. Hace prune
+    periódico de la retención. Es el único que escribe el archivo."""
+    _audit_prune_file()
+    batch = []
+    while True:
+        try:
+            item = _audit_q.get(timeout=2.0)
+            batch.append(item)
+            # drenar lo que haya sin bloquear
+            while len(batch) < 500:
+                try:
+                    batch.append(_audit_q.get_nowait())
+                except queue.Empty:
+                    break
+            _audit_write_recs(batch)
+            batch = []
+        except queue.Empty:
+            pass
+        # prune una vez por hora
+        if now() - _audit_last_prune > 3600:
+            _audit_prune_file()
+
+
+def audit_flush_remaining():
+    """Drena lo que quede en la cola a disco (para SIGTERM / salida)."""
+    batch = []
+    try:
+        while True:
+            batch.append(_audit_q.get_nowait())
+    except queue.Empty:
+        pass
+    _audit_write_recs(batch)
+
+
+def _audit_load_window(window_sec: float) -> "Dict[str, list]":
+    """Carga los registros dentro de la ventana, agrupados por node_id."""
+    cutoff = now() - window_sec
+    by_node: Dict[str, list] = {}
+    with _audit_file_lock:
+        if not os.path.exists(GPS_AUDIT_FILE):
+            return by_node
+        with open(GPS_AUDIT_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue  # línea a medio escribir: la ignoramos
+                if r.get("ts", 0) >= cutoff and r.get("node_id"):
+                    by_node.setdefault(r["node_id"], []).append(r)
+    return by_node
+
+
+# ── Helpers de precisión / geometría ────────────────────────────────────────
+
+def _trailing_zero_bits(v) -> int:
+    v = abs(int(v))
+    if v == 0:
+        return 32
+    c = 0
+    while c < 32 and (v & 1) == 0:
+        v >>= 1
+        c += 1
+    return c
+
+
+def effective_precision(lat_i, lon_i, precision_bits) -> Optional[int]:
+    """Precisión efectiva en bits. Si viene 1..31 la usamos; si no viene o es
+    0/32 la inferimos contando bits bajos en cero de los enteros crudos."""
+    if lat_i is None or lon_i is None:
+        return None
+    if precision_bits is not None and 0 < int(precision_bits) < 32:
+        return int(precision_bits)
+    zeros = min(_trailing_zero_bits(lat_i), _trailing_zero_bits(lon_i))
+    return 32 - zeros
+
+
+def cell_size_m(precision: int, lat_deg: float) -> float:
+    """Lado (N-S, el mayor) de la celda de cuantización en metros."""
+    step_deg = (2 ** (32 - precision)) * 1e-7
+    return step_deg * 111320.0   # lat; lon = esto * cos(lat) ≤ lat
+
+
+def _median_int(vals):
+    return statistics.median(vals)
+
+
+def audit_node_metrics(recs: list) -> dict:
+    """Calcula todas las métricas de un nodo sobre su lista de registros
+    (ya filtrada a la ventana). Devuelve además 'clase' y 'motivo'."""
+    recs = sorted(recs, key=lambda r: r.get("ts", 0))
+    n_total = len(recs)
+    spont = [r for r in recs if not r.get("is_response")]
+    n_spont = len(spont)
+
+    # horas observadas (primer→último paquete, todos los tipos)
+    ts_all = [r["ts"] for r in recs]
+    span_s = (max(ts_all) - min(ts_all)) if n_total >= 2 else 0.0
+    hours = span_s / 3600.0
+    rate = (n_spont / hours) if hours > 0 else 0.0
+
+    # intervalo mediano entre espontáneas
+    ts_sp = sorted(r["ts"] for r in spont)
+    intervals = [b - a for a, b in zip(ts_sp, ts_sp[1:])]
+    median_interval = statistics.median(intervals) if intervals else None
+
+    # posiciones con coordenadas (geometría sobre todas, con coords)
+    pts = [(r, r.get("lat_i"), r.get("lon_i")) for r in recs
+           if r.get("lat_i") is not None and r.get("lon_i") is not None]
+    cells = {(li, lo) for _, li, lo in pts}
+    celdas_distintas = len(cells)
+
+    # fracción de posiciones idénticas a la anterior
+    ident = 0
+    prev = None
+    for _, li, lo in [(r, r.get("lat_i"), r.get("lon_i")) for r in recs]:
+        if prev is not None and li == prev[0] and lo == prev[1]:
+            ident += 1
+        prev = (li, lo)
+    frac_ident = (ident / (n_total - 1)) if n_total >= 2 else 0.0
+
+    # precisión efectiva predominante y tamaño de celda
+    precs = [effective_precision(li, lo, r.get("precision_bits")) for r, li, lo in pts]
+    precs = [p for p in precs if p is not None]
+    eff_prec = None
+    if precs:
+        eff_prec = int(statistics.median(precs))
+    lat_ref = (_median_int([li for _, li, _ in pts]) * 1e-7) if pts else 0.0
+    cell_m = cell_size_m(eff_prec, lat_ref) if eff_prec is not None else None
+    full = (eff_prec is not None and eff_prec >= AUDIT_FULL_PRECISION_BITS)
+    move_thr = AUDIT_JITTER_M if full else (cell_m if cell_m else AUDIT_JITTER_M)
+
+    # desplazamiento desde la mediana y radio de giro (centroide)
+    desp_max_m = 0.0
+    radio_giro_m = 0.0
+    if pts:
+        med_lat = _median_int([li for _, li, _ in pts]) * 1e-7
+        med_lon = _median_int([lo for _, _, lo in pts]) * 1e-7
+        mean_lat = (sum(li for _, li, _ in pts) / len(pts)) * 1e-7
+        mean_lon = (sum(lo for _, _, lo in pts) / len(pts)) * 1e-7
+        d_med, d_cen2 = [], []
+        for _, li, lo in pts:
+            la, latd = li * 1e-7, lo * 1e-7
+            try:
+                d_med.append(haversine_km(med_lat, med_lon, la, latd) * 1000)
+                dc = haversine_km(mean_lat, mean_lon, la, latd) * 1000
+                d_cen2.append(dc * dc)
+            except Exception:
+                pass
+        desp_max_m = max(d_med) if d_med else 0.0
+        radio_giro_m = math.sqrt(sum(d_cen2) / len(d_cen2)) if d_cen2 else 0.0
+
+    # recorrido (tramos sobre umbral, gap ≤ GAP) y saltos imposibles
+    recorrido_km = 0.0
+    saltos_imposibles = 0
+    max_speed_kmh = 0.0
+    plausible_leg = False
+    for (ra, lia, loa), (rb, lib, lob) in zip(pts, pts[1:]):
+        dt = rb["ts"] - ra["ts"]
+        if dt <= 0 or dt > AUDIT_GAP_SEC:
+            continue
+        try:
+            d_km = haversine_km(lia * 1e-7, loa * 1e-7, lib * 1e-7, lob * 1e-7)
+        except Exception:
+            continue
+        speed = d_km / (dt / 3600.0)
+        max_speed_kmh = max(max_speed_kmh, speed)
+        if speed > AUDIT_MAX_SPEED_KMH:
+            saltos_imposibles += 1
+        # Con precisión completa un tramo es movimiento si supera el jitter;
+        # con precisión baja no hay jitter sub-celda, así que cualquier cambio
+        # de celda (par lat_i/lon_i distinto) ya es un desplazamiento real.
+        cell_changed = (lia, loa) != (lib, lob)
+        is_move = (d_km * 1000 > AUDIT_JITTER_M) if full else cell_changed
+        if is_move:
+            recorrido_km += d_km
+            if speed <= AUDIT_MAX_SPEED_KMH:
+                plausible_leg = True
+
+    # location_source predominante
+    srcs = [r.get("location_source") for r in recs if r.get("location_source")]
+    loc_src = None
+    if srcs:
+        loc_src = max(set(srcs), key=srcs.count)
+
+    # ── Clasificación ──────────────────────────────────────────────────────
+    moved_detectable = (desp_max_m > AUDIT_JITTER_M) if full else (celdas_distintas > 1)
+    if full:
+        movil = (desp_max_m > AUDIT_MOVIL_NET_M and plausible_leg
+                 and recorrido_km * 1000 > AUDIT_MOVIL_NET_M)
+    else:
+        movil = (celdas_distintas >= 3 and plausible_leg
+                 and cell_m is not None and recorrido_km * 1000 > 2 * cell_m)
+
+    if n_spont < AUDIT_MIN_POS:
+        clase = "insuficiente"
+        motivo = f"solo {n_spont} pos espontáneas (<{AUDIT_MIN_POS})"
+    elif (not full) and cell_m is not None and cell_m > AUDIT_INDET_CELL_M and celdas_distintas <= 1:
+        clase = "indeterminado"
+        motivo = (f"precisión {eff_prec}b: celda {cell_m:.0f}m > {AUDIT_INDET_CELL_M:.0f}m "
+                  f"y sin cambio de celda; no alcanza para saber si se mueve")
+    elif saltos_imposibles >= 2:
+        clase = "jitter_gps"
+        motivo = f"{saltos_imposibles} tramos a >{AUDIT_MAX_SPEED_KMH:.0f}km/h: fix malo, no movimiento"
+    elif movil:
+        clase = "movil_real"
+        if full:
+            motivo = f"desplazamiento {desp_max_m:.0f}m, recorrido {recorrido_km:.1f}km, velocidad plausible"
+        else:
+            motivo = f"{celdas_distintas} celdas en secuencia, recorrido {recorrido_km:.1f}km"
+    elif hours < AUDIT_MIN_HOURS:
+        clase = "insuficiente"
+        motivo = f"solo {hours:.1f}h observadas (<{AUDIT_MIN_HOURS:.0f}h)"
+    elif rate > AUDIT_RATE_SPAM and not moved_detectable:
+        if loc_src == "LOC_MANUAL":
+            clase = "posicion_fija_al_pedo"
+            motivo = f"{rate:.1f} pos/h de una posición MANUAL que no cambia nunca"
+        else:
+            clase = "gps_al_pedo"
+            why = "misma celda" if celdas_distintas <= 1 else f"desplazamiento {desp_max_m:.0f}m<{AUDIT_JITTER_M:.0f}m"
+            motivo = f"{rate:.1f} pos/h sin movimiento ({why})"
+    elif recorrido_km * 1000 > 3 * move_thr and desp_max_m < move_thr:
+        clase = "jitter_gps"
+        motivo = f"recorrido {recorrido_km:.1f}km pero sin desplazamiento neto ({desp_max_m:.0f}m)"
+    else:
+        clase = "normal"
+        motivo = f"{rate:.1f} pos/h, sin alertas"
+
+    return {
+        "clase": clase,
+        "motivo": motivo,
+        "pos_total": n_total,
+        "pos_espontaneas": n_spont,
+        "horas_observadas": round(hours, 2),
+        "pos_por_hora": round(rate, 2),
+        "intervalo_mediano_s": round(median_interval) if median_interval is not None else "",
+        "celdas_distintas": celdas_distintas,
+        "desplazamiento_max_m": round(desp_max_m, 1),
+        "radio_giro_m": round(radio_giro_m, 1),
+        "recorrido_km": round(recorrido_km, 3),
+        "max_speed_kmh": round(max_speed_kmh, 1),
+        "saltos_imposibles": saltos_imposibles,
+        "location_source": loc_src or "",
+        "frac_identicas": round(frac_ident, 3),
+        "precision_bits_efectiva": eff_prec if eff_prec is not None else "",
+        "celda_m": round(cell_m, 1) if cell_m is not None else "",
+    }
+
+
+def _node_names(nid: str):
+    """short_name, long_name, role de un nodo. Prueba el id canónico (!hex) y,
+    por el bug del ID partido, también la clave decimal entera."""
+    with nodes_lock:
+        e = nodes.get(nid)
+        if e is None and nid.startswith("!"):
+            try:
+                e = nodes.get(str(int(nid[1:], 16)))
+            except ValueError:
+                e = None
+        if e is not None:
+            return e.short_name or "", e.long_name or "", e.role or ""
+    return "", "", ""
 
 
 def _csv_safe(value):
@@ -527,6 +1153,67 @@ def export_nodes_csv():
     return resp
 
 
+@app.get("/export/gps_audit.csv")
+def export_gps_audit_csv():
+    """
+    Auditoría de posiciones por nodo: distingue "GPS al pedo" (manda seguido sin
+    moverse) de desplazamiento real. Una fila por nodo, ordenada por pos/h desc.
+    Acceso restringido: solo 127.0.0.1 o ?token=<GPS_AUDIT_TOKEN>.
+    Parámetro ?window=6h|24h|7d (default 24h).
+    """
+    import io
+    import csv
+    from flask import request as flask_req
+
+    # ── Control de acceso ───────────────────────────────────────────────────
+    client_ip = flask_req.remote_addr or ""
+    token_ok = bool(GPS_AUDIT_TOKEN) and flask_req.args.get("token") == GPS_AUDIT_TOKEN
+    if client_ip not in ("127.0.0.1", "::1") and not token_ok:
+        return Response("403 — acceso restringido (127.0.0.1 o token)\n",
+                        status=403, mimetype="text/plain; charset=utf-8")
+
+    win_key = flask_req.args.get("window", GPS_AUDIT_DEFAULT_WINDOW)
+    win_sec = GPS_AUDIT_WINDOWS.get(win_key)
+    if win_sec is None:
+        return Response(f"400 — window inválida. Opciones: {', '.join(GPS_AUDIT_WINDOWS)}\n",
+                        status=400, mimetype="text/plain; charset=utf-8")
+
+    by_node = _audit_load_window(win_sec)
+
+    rows = []
+    for nid, recs in by_node.items():
+        m = audit_node_metrics(recs)
+        sn, ln, role = _node_names(nid)
+        rows.append((m["pos_por_hora"], {
+            "node_id": nid, "short_name": sn, "long_name": ln, "role": role, **m,
+        }))
+    rows.sort(key=lambda t: t[0], reverse=True)
+
+    cols = [
+        "node_id", "short_name", "long_name", "role", "clase", "motivo",
+        "precision_bits_efectiva", "celda_m",
+        "pos_total", "pos_espontaneas", "horas_observadas", "pos_por_hora",
+        "intervalo_mediano_s", "celdas_distintas", "desplazamiento_max_m",
+        "radio_giro_m", "recorrido_km", "max_speed_kmh", "saltos_imposibles",
+        "location_source", "frac_identicas",
+    ]
+    text_cols = {"node_id", "short_name", "long_name", "role", "clase",
+                 "motivo", "location_source"}
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(cols + ["ventana"])
+    for _, d in rows:
+        writer.writerow([
+            (_csv_safe(d.get(c, "")) if c in text_cols else d.get(c, ""))
+            for c in cols
+        ] + [win_key])
+
+    resp = Response(output.getvalue(), mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="gps_audit_{win_key}.csv"'
+    return resp
+
+
 @app.get("/logo")
 def serve_logo():
     import os
@@ -585,7 +1272,7 @@ def index():
     html, body {{ height: 100%; background: var(--bg); color: var(--text);
                   font-family: var(--sans); font-size: 15px; }}
 
-    .wrap {{ display: flex; height: 100%; }}
+    .wrap {{ display: flex; height: 100%; position: relative; }}
 
     /* ── MAPA ── */
     #map {{ flex: 1; }}
@@ -658,6 +1345,118 @@ def index():
     }}
     .map-legend .ml-row {{ display: flex; align-items: center; gap: 8px; padding: 2px 0; }}
     .map-legend img {{ width: 12px; height: 20px; }}
+
+    /* ── PANEL DE ESTADÍSTICAS (abajo-izquierda sobre el mapa) ── */
+    .map-stats {{
+      background: rgba(24, 28, 37, .9);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font: 12px var(--sans);
+      line-height: 1.3;
+      max-width: 280px;
+      box-shadow: 0 2px 8px rgba(0,0,0,.4);
+    }}
+    .map-stats .ms-title {{
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }}
+    .map-stats .ms-row {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 2px 0;
+    }}
+    .map-stats .ms-lbl {{ color: var(--muted); }}
+    .map-stats .ms-val {{ color: #fff; font-weight: 600; text-align: right; }}
+    .map-stats .ms-val b {{ color: var(--accent); font-family: var(--mono); }}
+    .map-stats .ms-empty {{ color: var(--muted); }}
+    .map-stats .ms-sub {{
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+      margin: 0 0 3px;
+    }}
+    /* Cada sección es un bloque, separado del anterior por una línea */
+    .map-stats .ms-block {{
+      border-top: 1px solid var(--border);
+      margin-top: 7px;
+      padding-top: 7px;
+    }}
+    .map-stats .ms-block:first-child {{ border-top: none; margin-top: 0; padding-top: 0; }}
+    .map-stats .ms-click {{ cursor: pointer; border-radius: 4px; margin: 0 -4px; padding: 2px 4px; }}
+    .map-stats .ms-click:hover {{ background: rgba(59,130,246,.18); }}
+    /* Top 3 (telemetría / GPS): tipografía en blanco llamativo */
+    .map-stats .ms-top-title {{ color: #fff; font-weight: 700; }}
+    .map-stats .ms-top .ms-lbl {{ color: #fff; font-weight: 600; }}
+    .map-stats .ms-top .ms-val {{ color: #fff; }}
+    .map-stats .ms-top .ms-val b {{ color: #fff; }}
+
+    /* ── BARRA SUPERIOR FLOTANTE (los 5 top-3) ── */
+    #top-bar {{
+      position: absolute;
+      top: 8px;
+      left: auto;
+      right: 308px;            /* ancho del sidebar (300) + 8 de margen: queda a la derecha */
+      max-width: calc(100% - 316px);
+      z-index: 1000;
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      align-items: stretch;
+      overflow-x: auto;
+      pointer-events: none;    /* el mapa sigue usable entre columnas */
+    }}
+    #top-bar .tb-col {{
+      pointer-events: auto;
+      flex: 0 0 auto;          /* al tamaño del contenido, no estiradas */
+      min-width: 136px;        /* ~15% más ancho que antes (118px) */
+      background: rgba(24, 28, 37, .92);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font: 11px var(--sans);
+      line-height: 1.25;
+      box-shadow: 0 2px 8px rgba(0,0,0,.4);
+    }}
+    #top-bar .tb-title {{
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      color: #fff;
+      font-weight: 700;
+      margin-bottom: 5px;
+      white-space: nowrap;
+    }}
+    #top-bar .tb-row {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 1px 0;
+    }}
+    #top-bar .tb-name {{
+      color: #fff;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1 1 auto;
+      min-width: 0;
+    }}
+    #top-bar .tb-val {{ color: #fff; white-space: nowrap; flex-shrink: 0; }}
+    #top-bar .tb-val b {{ font-family: var(--mono); }}
+    #top-bar .tb-rate {{ color: var(--muted); white-space: nowrap; flex-shrink: 0; margin-left: 2px; }}
+    #top-bar .tb-rate b {{ font-family: var(--mono); color: #cbd5e1; }}
+    #top-bar .tb-empty {{ color: var(--muted); }}
+    #top-bar .tb-click {{ cursor: pointer; border-radius: 4px; margin: 0 -4px; padding: 1px 4px; }}
+    #top-bar .tb-click:hover {{ background: rgba(59,130,246,.18); }}
 
     /* ── LEGEND / EXPORT ── */
     .legend {{
@@ -783,6 +1582,7 @@ def index():
 <body>
 <div class="wrap">
   <div id="map"></div>
+  <div id="top-bar"></div>
   <div id="side">
 
     <div class="side-header">
@@ -818,7 +1618,7 @@ def index():
       </div>
       <div class="stat-box">
         <div class="stat-num" id="st-msgs24h">0</div>
-        <div class="stat-lbl">msgs 6hs</div>
+        <div class="stat-lbl">msgs 24hs</div>
       </div>
     </div>
 
@@ -878,6 +1678,7 @@ const LEAFLET_SHADOW_URL = "https://unpkg.com/leaflet@1.9.4/dist/images/marker-s
 
 const FILTER_ROUTER      = "hue-rotate(-210deg) saturate(2)";
 const FILTER_CLIENT_BASE = "hue-rotate(-150deg) saturate(2) brightness(1.15)";
+const FILTER_CLIENT_MUTE = "hue-rotate(-90deg) saturate(2)";
 
 function markerIcon(role) {{
   const r = (role || "").toUpperCase();
@@ -891,6 +1692,8 @@ function markerIcon(role) {{
     filter = FILTER_ROUTER;
   }} else if (r === "CLIENT_BASE") {{
     filter = FILTER_CLIENT_BASE;
+  }} else if (r === "CLIENT_MUTE") {{
+    filter = FILTER_CLIENT_MUTE;
   }}
 
   if (!filter) return null;  // null → Leaflet default sin tocar
@@ -920,6 +1723,7 @@ legendCtl.onAdd = function () {{
   const rows = [
     [FILTER_ROUTER,      "Router"],
     [FILTER_CLIENT_BASE, "Client base"],
+    [FILTER_CLIENT_MUTE, "Client mute"],
     ["none",             "Client / otro"],
   ];
   div.innerHTML = rows.map(([f, lbl]) => `
@@ -931,6 +1735,109 @@ legendCtl.onAdd = function () {{
   return div;
 }};
 legendCtl.addTo(map);
+
+// ─── Panel de estadísticas (abajo-izquierda) ────────────────────────────────
+// Diseñado para ir sumando más métricas: cada una es una fila ms-row.
+const statsCtl = L.control({{ position: "bottomleft" }});
+let statsDiv = null;
+statsCtl.onAdd = function () {{
+  statsDiv = L.DomUtil.create("div", "map-stats");
+  statsDiv.innerHTML = '<div class="ms-empty">Sin datos aún</div>';
+  L.DomEvent.disableClickPropagation(statsDiv);
+  return statsDiv;
+}};
+statsCtl.addTo(map);
+
+// Centra el mapa en la posición GPS de un nodo y abre su popup.
+function focusNode(nodeId) {{
+  const n = nodeIndex[nodeId];
+  if (!n || n.lat == null || n.lon == null) return;
+  map.setView([n.lat, n.lon], Math.max(map.getZoom(), 14));
+  const e = markers.get(nodeId);
+  (e?.mk || e)?.openPopup();
+}}
+
+// Barra superior flotante: los 5 top-3 lado a lado.
+function renderTopBar(st) {{
+  const bar = document.getElementById("top-bar");
+  if (!bar) return;
+  const cols = [
+    ["Telemetría",    st.top_tel,        "pqts"],
+    ["GPS",           st.top_gps,        "pqts"],
+    ["NodeInfo",      st.top_info,       "pqts"],
+    ["Km recorridos", st.top_travel,     "km"],
+    ["Traceroute",    st.top_traceroute, "req"],
+  ];
+  bar.innerHTML = cols.map(([titulo, items, unidad]) => {{
+    let rows = "";
+    if (items && items.length) {{
+      items.forEach((it, i) => {{
+        const ni = nodeIndex[it.node_id];
+        const hasPos = !!(ni && ni.lat != null && ni.lon != null);
+        rows += `
+        <div class="tb-row${{hasPos ? ' tb-click' : ''}}"${{hasPos ? ` onclick="focusNode('${{it.node_id}}')"` : ''}}>
+          <span class="tb-name">${{i + 1}}. ${{escapeHtml(it.name)}}</span>
+          <span class="tb-val"><b>${{it.packets}}</b> ${{unidad}}</span>${{it.pph != null ? `<span class="tb-rate"><b>${{it.pph}}</b>/h</span>` : ''}}
+        </div>`;
+      }});
+    }} else {{
+      rows = '<div class="tb-row"><span class="tb-empty">Sin datos aún</span></div>';
+    }}
+    return `<div class="tb-col"><div class="tb-title">Top 3 · ${{titulo}}</div>${{rows}}</div>`;
+  }}).join("");
+}}
+
+function renderMapStats(st) {{
+  if (!statsDiv) return;
+  const blocks = [];   // cada bloque se separa del anterior con una línea
+
+  // ── Bloque: Tráfico (nodo más activo + contadores de sesión) ─────────────
+  {{
+    let b = '<div class="ms-sub">Tráfico</div>';
+    if (st.top_active) {{
+      b += `
+      <div class="ms-row">
+        <span class="ms-lbl">Nodo más activo</span>
+        <span class="ms-val">${{escapeHtml(st.top_active.name)}} · <b>${{st.top_active.packets}}</b> pqts</span>
+      </div>`;
+    }}
+    const traffic = [
+      ["Msgs. canales conocidos", st.pkt_known_msgs],
+      ["Canales desconocidos",    st.pkt_unknown_ch],
+      ["Resto de paquetes",       st.pkt_other],
+    ];
+    for (const [lbl, val] of traffic) {{
+      if (val != null) {{
+        b += `
+      <div class="ms-row">
+        <span class="ms-lbl">${{lbl}}</span>
+        <span class="ms-val"><b>${{val}}</b></span>
+      </div>`;
+      }}
+    }}
+    blocks.push(b);
+  }}
+
+  // ── Bloque: ChUtil promedio por nodo (clickeable → va al GPS) ────────────
+  if (st.chutil_nodes && st.chutil_nodes.length) {{
+    let b = '<div class="ms-sub">ChUtil prom. por nodo</div>';
+    for (const cn of st.chutil_nodes) {{
+      const v  = cn.avg != null ? `<b>${{cn.avg}}</b> %` : "—";
+      const ni = nodeIndex[cn.node_id];
+      const hasPos = !!(ni && ni.lat != null && ni.lon != null);
+      b += `
+      <div class="ms-row${{hasPos ? ' ms-click' : ''}}"${{hasPos ? ` onclick="focusNode('${{cn.node_id}}')"` : ''}}>
+        <span class="ms-lbl">${{escapeHtml(cn.name)}}</span>
+        <span class="ms-val">${{v}}</span>
+      </div>`;
+    }}
+    blocks.push(b);
+  }}
+
+  statsDiv.innerHTML = blocks.length
+    ? blocks.map(b => `<div class="ms-block">${{b}}</div>`).join("")
+    : '<div class="ms-empty">Sin datos aún</div>';
+}}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function fmtAge(sec) {{
@@ -1115,6 +2022,12 @@ function updateStatus(st) {{
 
   const msgsEl = document.getElementById("st-msgs24h");
   if (msgsEl) msgsEl.textContent = st.msgs_24h != null ? st.msgs_24h : "—";
+
+  // Barra superior flotante con los 5 top-3
+  renderTopBar(st);
+
+  // Panel de estadísticas sobre el mapa
+  renderMapStats(st);
 }}
 
 function fmtTime(ts) {{
@@ -1256,6 +2169,22 @@ def main():
     # Reset de NodeDB local cada 72 horas
     t_ndb = threading.Thread(target=nodedb_reset_thread, daemon=True, name="nodedb-reset")
     t_ndb.start()
+
+    # Hilo escritor de la auditoría de posiciones (persiste la cola a disco)
+    t_audit = threading.Thread(target=audit_writer_thread, daemon=True, name="gps-audit")
+    t_audit.start()
+
+    # Al recibir SIGTERM (reinicio cada ~6h), drenar lo que quede en la cola
+    def _on_sigterm(signum, frame):
+        log.info("SIGTERM: drenando auditoría de posiciones...")
+        try:
+            audit_flush_remaining()
+        finally:
+            os._exit(0)
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError) as e:
+        log.warning(f"No se pudo registrar SIGTERM: {e}")
 
     log.info(f"Servidor en https://{BIND_HOST}:{BIND_PORT}")
     import os as _ssl_os
